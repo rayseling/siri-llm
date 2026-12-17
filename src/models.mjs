@@ -39,6 +39,7 @@ export function buildModelsRequest(source) {
  * @throws {UpstreamError} 状态码不是 2xx、内容不是 JSON、或上游返回了错误信息时
  */
 export function parseModels(status, body, contentType) {
+	if (status >= 300 && status < 400) throw new UpstreamError(`上游返回重定向（HTTP ${status}），已阻止自动跳转以保护凭据，请填写最终地址。`, status);
 	if (status < 200 || status >= 300) throw new UpstreamError(`上游返回 ${status}：${errorMessage(body)}`, status);
 	let json;
 	try {
@@ -67,7 +68,7 @@ export async function listModels(source, { timeout = 15 } = {}) {
 	const { url, headers } = buildModelsRequest(source);
 	let response;
 	try {
-		response = await fetch({ url, method: "GET", headers, timeout, ...(source.policy && { policy: source.policy }) });
+		response = await fetch({ url, method: "GET", headers, timeout, redirection: false, ...(source.policy && { policy: source.policy }) });
 	} catch (error) {
 		throw new UpstreamError(`连不上模型服务：${failureText(error)}`);
 	}

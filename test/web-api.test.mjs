@@ -4,7 +4,7 @@ import { surge } from "./surge-global.mjs";
 import { bytesToBase64 } from "../src/bytes.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "../src/compose.mjs";
 import { DEFAULT_VISION_PROMPT } from "../src/vision.mjs";
-import { TIMEOUT, defaultSystemPrompt, resolveConfig } from "../src/config.mjs";
+import { SESSION_TTL, TIMEOUT, defaultSystemPrompt, resolveConfig } from "../src/config.mjs";
 import { isEnabled } from "../src/features.mjs";
 import { MAX_IMAGE_BYTES } from "../src/image.mjs";
 import { loadArgs, readSettings } from "../src/settings.mjs";
@@ -46,7 +46,7 @@ test("state：值来自模块参数，密钥只给「有没有填」和遮住的
 	assert.ok(!JSON.stringify(view).includes("1234567890abcdef"), "密钥不会出现在响应里");
 	assert.ok(!JSON.stringify(view).includes('"short"'));
 	assert.deepEqual(view.saved, []);
-	assert.deepEqual(view.limits, { timeout: TIMEOUT, custom: 20 });
+	assert.deepEqual(view.limits, { timeout: TIMEOUT, sessionTTL: SESSION_TTL, custom: 20 });
 	assert.deepEqual(view.builtin, { plain: defaultSystemPrompt(false), draw: defaultSystemPrompt(true), compose: DEFAULT_COMPOSE_PROMPT, vision: DEFAULT_VISION_PROMPT });
 	assert.equal(view.values.ComposePrompt, "", "创作提示词默认留空，用内置的");
 	assert.notEqual(view.builtin.plain, view.builtin.draw);
@@ -428,7 +428,7 @@ test("reset 清掉面板里保存的全部设置，改回用模块参数；clear
 	surge.store.set("SiriLLM", JSON.stringify({ ok: 2, fail: 1, last: { ok: true, kind: "text", t: 1, ms: 1, chars: 1 }, balance: { id: "x", text: "¥1.00", t: 1 }, images: ["a"] }));
 
 	let view = await api("clear-stats");
-	assert.deepEqual(view.stats, { ok: 0, fail: 0, passed: 0, total: 0, rate: null, average: "" });
+	assert.deepEqual(view.stats, { ok: 0, fail: 0, passed: 0, total: 0, rate: null, average: "", sessions: 0 });
 	assert.deepEqual(view.history, []);
 	assert.equal(view.values.Provider, "claude", "设置还在");
 	const state = readState();
@@ -453,7 +453,7 @@ test("handleApi：不存在的操作 404；请求体不是 JSON / 不是对象�
 	await rejects(handleApi("state", '"text"'), 400, /格式不对/);
 	assert.equal((await handleApi("state", "")).ok, true);
 	assert.equal((await handleApi("state", undefined)).ok, true);
-	assert.deepEqual(ACTION_NAMES, ["state", "save", "test", "models", "draw", "balance", "reset", "clear-stats"]);
+	assert.deepEqual(ACTION_NAMES, ["state", "save", "test", "models", "draw", "balance", "reset", "clear-stats", "clear-sessions"]);
 });
 
 test("密钥只进不出：不管调哪个接口、成功还是失败，响应里都不会出现已保存或刚提交的密钥", async t => {
@@ -465,19 +465,20 @@ test("密钥只进不出：不管调哪个接口、成功还是失败，响应�
 	});
 	t.after(() => up.close());
 	fresh({ Provider: "relay", RelayURL: `${up.url}/v1`, RelayModel: "m", RelayKey: secret, ImageProvider: "relay", ImageModel: "i" });
+	const expectedOrigins = { RelayURL: up.url };
 	const responses = [
 		await api("state"),
-		await api("save", { set: { RelayKey: `${secret}-new`, Timeout: "70" } }),
+		await api("save", { set: { RelayKey: `${secret}-new`, Timeout: "70" }, expectedOrigins }),
 		await api("test", { prompt: "hi" }),
-		await api("test", { values: { RelayKey: `${secret}-draft` } }),
-		await api("models", { values: { RelayKey: `${secret}-draft2` } }),
+		await api("test", { values: { RelayKey: `${secret}-draft` }, expectedOrigins }),
+		await api("models", { values: { RelayKey: `${secret}-draft2` }, expectedOrigins }),
 		await api("models", { target: "image" }),
 		await api("draw", {}),
 		await api("balance"),
 		await api("clear-stats"),
 		buildView(),
-		await api("save", { set: { RelayKey: "k".repeat(401) } }).catch(error => ({ error: error.message })),
-		await api("save", { set: { RelayKey: `${secret} 带空格` } }).catch(error => ({ error: error.message })),
+		await api("save", { set: { RelayKey: "k".repeat(401) }, expectedOrigins }).catch(error => ({ error: error.message })),
+		await api("save", { set: { RelayKey: `${secret} 带空格` }, expectedOrigins }).catch(error => ({ error: error.message })),
 		await api("reset"),
 	];
 	const text = JSON.stringify(responses);
@@ -596,7 +597,7 @@ test("state：统计和请求记录——成功率、放行次数、平均耗时
 		}),
 	);
 	const view = await api("state");
-	assert.deepEqual(view.stats, { ok: 3, fail: 1, passed: 2, total: 4, rate: 75, average: "3.0 秒" });
+	assert.deepEqual(view.stats, { ok: 3, fail: 1, passed: 2, total: 4, rate: 75, average: "3.0 秒", sessions: 0 });
 	assert.deepEqual(
 		view.history.map(entry => [entry.feature, entry.pass, entry.ok, entry.kind]),
 		[
@@ -615,7 +616,7 @@ test("state：统计和请求记录——成功率、放行次数、平均耗时
 test("state：一条请求都没有时，成功率是 null，平均耗时是空，请求记录是空数组", async () => {
 	fresh({});
 	const view = await api("state");
-	assert.deepEqual(view.stats, { ok: 0, fail: 0, passed: 0, total: 0, rate: null, average: "" });
+	assert.deepEqual(view.stats, { ok: 0, fail: 0, passed: 0, total: 0, rate: null, average: "", sessions: 0 });
 	assert.deepEqual(view.history, []);
 	surge.store.set("SiriLLM", JSON.stringify({ ok: 0, fail: 2, history: "坏掉的" }));
 	const bad = await api("state");

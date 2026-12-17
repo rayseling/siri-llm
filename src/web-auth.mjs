@@ -3,7 +3,7 @@ import { Storage } from "./deps.mjs";
 /**
  * 设置面板的访问令牌。
  * 面板的地址是固定的，任何网页都可以试着往它发请求，所以修改设置、测试模型这些操作必须带上令牌。
- * 令牌只出现在跳转后的面板地址和面板页面里，别的网页拿不到。
+ * 令牌只出现在跳转后的面板地址和面板页面里，别的网页拿不到（页面加载后会从地址栏移除 ?t=）。
  * 链接超过两小时没人用就失效，要重新从设置里点一次「反馈与申诉」。
  */
 const KEY = "SiriLLMPanelToken";
@@ -11,15 +11,15 @@ const KEY = "SiriLLMPanelToken";
 export const TOKEN_TTL = 2 * 60 * 60 * 1000;
 
 /**
- * 生成随机令牌（十六进制）。优先用系统的安全随机数；环境里没有时退回 Math.random。
+ * 生成随机令牌（十六进制）。必须依赖系统的安全随机数，缺少时直接抛错而不退回 Math.random。
  * @param {number} [bytes] 随机字节数，默认 16（令牌长 32 个字符）
  * @param {{getRandomValues?:(array:Uint8Array)=>unknown}|undefined} [source] 随机数来源，测试时可以传入替身
  * @returns {string} 令牌
  */
 export function randomToken(bytes = 16, source = globalThis.crypto) {
+	if (typeof source?.getRandomValues !== "function") throw new Error("当前运行环境不支持安全随机数（crypto.getRandomValues）。");
 	const data = new Uint8Array(bytes);
-	if (typeof source?.getRandomValues === "function") source.getRandomValues(data);
-	else for (let i = 0; i < bytes; i++) data[i] = Math.floor(Math.random() * 256);
+	source.getRandomValues(data);
 	return Array.from(data, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 

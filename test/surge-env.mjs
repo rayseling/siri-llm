@@ -34,6 +34,7 @@ export function createSurge({ allowExternal = false } = {}) {
 				method: method.toUpperCase(),
 				headers: opts.headers,
 				body: hasBody ? opts.body : undefined,
+				redirect: opts["auto-redirect"] === false ? "manual" : "follow",
 				signal: AbortSignal.timeout((opts.timeout ?? 5) * 1000),
 			})
 				.then(async res => callback(null, { status: res.status, headers: Object.fromEntries(res.headers) }, opts["binary-mode"] ? new Uint8Array(await res.arrayBuffer()) : await res.text()))

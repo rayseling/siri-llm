@@ -21,10 +21,11 @@ const { outputFiles } = await build({ ...bundleOptions, write: false, logLevel: 
 const code = Object.fromEntries(outputFiles.map(file => [basename(file.path), file.text]));
 
 /** 在沙盒里跑一个打包文件，返回 $done 收到的参数；logs 收集脚本打出的全部日志；body 是对象时转成 JSON，是文字时原样使用 */
-function runBundle(file, { surge, logs = [], argument, body, url = "https://prod-yabuli.qianwen.com/v1/sessions/responses", headers = {}, trigger, method = "POST" }) {
+function runBundle(file, { surge, logs = [], argument, body, url = "https://prod-yabuli.qianwen.com/v1/sessions/responses", headers = {}, trigger, method = "POST", crypto = globalThis.crypto }) {
 	surge.done.length = 0;
 	const sandbox = {
 		...surge.globals,
+		...(crypto && { crypto }),
 		console: { log: (...args) => logs.push(args.join(" ")) },
 		setTimeout,
 		clearTimeout,
@@ -51,6 +52,7 @@ test("打包文件：五个脚本，不依赖 Node（没有 require / import / p
 		assert.ok(!/[^\x00-\x7f]/.test(text), `${name} 应该只含 ASCII（中文被转义），避免编码问题`);
 		assert.ok(text.length < 200_000, `${name} 太大：${text.length}`);
 	}
+	assert.ok(!code["SiriLLM.web.js"].includes("\\u5728\\u5b98\\u65b9\\u5f00\\u53d1\\u8005\\u5e73\\u53f0\\u521b\\u5efa"), "运行时脚本不应打包 arguments.mjs 的参数说明");
 });
 
 test("打包文件：都是严格模式，由选项固定，不随上级目录里的 tsconfig 变", () => {
@@ -85,16 +87,16 @@ test("请求脚本（打包后）：追问发往带会话号的地址，取回�
 	assert.deepEqual(up.requests[1].body.messages.slice(1), [{ role: "user", content: "你好" }, { role: "assistant", content: "第1次回答" }, { role: "user", content: "你是什么模型" }]);
 });
 
-test("请求脚本（打包后）：配置有问题时显示原因；看不懂的请求原样放行", async () => {
+test("请求脚本（打包后）：配置有问题时显示原因；看不懂的请求 fail-closed 拦截并本地提示", async () => {
 	const surge = createSurge();
 	const out = await runBundle("SiriLLM.request.js", { surge, body: ask, argument: argString({ Provider: "claude" }) });
 	assert.equal(joinDeltas(parseFrames(out.response.body)).json.content, "还没配置好\n原因：Claude 的密钥（ClaudeKey）没填。\n处理：请在 Surge 的模块参数里补上。");
-	// 沙盒里创建的对象原型不同，deepEqual 会误报，所以比较序列化结果
-	const passThrough = await runBundle("SiriLLM.request.js", { surge, body: { hello: 1 }, argument: argString({ Provider: "grok", GrokKey: "k" }) });
-	assert.equal(JSON.stringify(passThrough), "{}");
-	assert.equal(surge.notifications.length, 1, "配置有问题显示在 Siri 里不弹通知；放行才弹一条");
+	const blocked = await runBundle("SiriLLM.request.js", { surge, body: { hello: 1 }, argument: argString({ Provider: "grok", GrokKey: "k" }) });
+	assert.equal(blocked.response.status, 200);
+	assert.match(joinDeltas(parseFrames(blocked.response.body)).json.content, /^请求已拦截[\s\S]*已阻止发送给千问/);
+	assert.equal(surge.notifications.length, 1, "配置有问题显示在 Siri 里不弹通知；拦截才弹一条");
 	assert.equal(surge.notifications[0].title, "Siri 大模型");
-	assert.equal(surge.notifications[0].subtitle, "请求格式看不懂，已交给千问");
+	assert.equal(surge.notifications[0].subtitle, "请求格式异常，已拦截");
 	assert.equal(surge.calls.length, 0);
 });
 
@@ -117,6 +119,7 @@ test("画图（打包后）：请求脚本生成图片并存本地，图片脚�
 	const served = await runBundle("SiriLLM.image.js", { surge, url, argument: argString({ LogLevel: "WARN" }) });
 	assert.equal(served.response.status, 200);
 	assert.equal(served.response.headers["Content-Type"], "image/png");
+	assert.equal(served.response.headers["Cache-Control"], "private, max-age=86400");
 	assert.equal(Object.prototype.toString.call(served.response.body), "[object Uint8Array]");
 	assert.deepEqual([...served.response.body], [...png]);
 });
@@ -255,7 +258,7 @@ test("设置面板（打包后）：入口直接跳到面板页；页面脚本�
 	panel.button("保存").click();
 	await panel.settle();
 	assert.equal(panel.toast().textContent, "已保存");
-	assert.deepEqual(JSON.parse(surge.store.get("SiriLLMSettings")), { RelayModel: "bundle-model-b" });
+	assert.deepEqual(JSON.parse(surge.store.get("SiriLLMSettings")), { version: 2, settings: { RelayModel: "bundle-model-b" }, origins: {} });
 	assert.equal(panel.app.querySelector(".sub").textContent, "中转 · bundle-model-b");
 	assert.equal(panel.value("关于", "版本"), version, "打包时把 package.json 里的版本号放进了面板");
 	assert.ok(!panel.dump().includes("bundle-secret-key"), "页面里没有密钥明文");
@@ -276,6 +279,17 @@ test("设置面板（打包后）：没有令牌或令牌错误时页面给 403�
 	const crossSite = await runBundle("SiriLLM.web.js", { surge, argument, method: "POST", url: `${WEB_ORIGIN}/siri-llm/api/save`, headers: { "x-siri-token": token, "sec-fetch-site": "cross-site" }, body: '{"set":{"GrokModel":"evil"}}' });
 	assert.equal(crossSite.response.status, 403);
 	assert.equal(surge.store.has("SiriLLMSettings"), false);
+});
+
+test("设置面板（打包后）：缺少安全随机数时返回 500 纯文本响应，不二次抛错、不带脚本", async () => {
+	const surge = createSurge();
+	const out = await runBundle("SiriLLM.web.js", { surge, method: "GET", url: `${WEB_ORIGIN}/gateway/oauth/banned`, argument: argString({}), crypto: null });
+	assert.equal(out.response.status, 500);
+	assert.equal(out.response.headers["Content-Type"], "text/plain; charset=utf-8");
+	assert.equal(out.response.headers["Content-Security-Policy"], "default-src 'none'; sandbox");
+	assert.ok(!out.response.body.includes("<script"));
+	assert.match(out.response.body, /安全随机数/);
+	assert.equal(out.response.headers.Location, undefined);
 });
 
 test("密钥不会出现在任何日志里（五个脚本、日志开到最详细也一样）", async t => {

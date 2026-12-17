@@ -1,8 +1,8 @@
 import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
-import { customProviderId, parseProviderId, readCustom, resolveCustom } from "./custom.mjs";
+import { customName, customProviderId, parseProviderId, readCustom, resolveCustom } from "./custom.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
 import { DEFAULT_PROVIDER, PROVIDERS, resolveProviderName, resolveServerTools } from "./providers.mjs";
-import { isGeminiURL, normalizeRelayURL } from "./urls.mjs";
+import { isGeminiURL, normalizeRelayURL, originOf } from "./urls.mjs";
 
 export { normalizeRelayURL };
 
@@ -27,6 +27,24 @@ export const DEFAULT_ACCOUNT_TEXT = "{model} · {balance}";
 
 /** 等待模型的时间（秒）：默认值与允许范围。上限要小于模块里脚本自身的超时（120 秒） */
 export const TIMEOUT = { default: 60, min: 10, max: 110 };
+
+/** 对话上下文保留时间（秒）：默认 600 秒（10 分钟），0 表示不保留并在下次请求或读写时清除已有本地历史 */
+export const SESSION_TTL = { default: 600, min: 0, max: 3600 };
+
+/** 从原始参数解析会话保留秒数（0 是合法值，不能用 || 回退） */
+export function resolveSessionTTL(args) {
+	const raw = Number.parseInt(args?.SessionTTL ?? "", 10);
+	return Number.isInteger(raw) ? Math.min(SESSION_TTL.max, Math.max(SESSION_TTL.min, raw)) : SESSION_TTL.default;
+}
+
+/** 计算当前生效服务商的隔离标识：切换服务商或更换中转/自定义服务商 origin 后不再复用旧上下文 */
+export function sessionScopeOf(args) {
+	const provider = resolveProviderName(args?.Provider || DEFAULT_PROVIDER) ?? String(args?.Provider || DEFAULT_PROVIDER).trim().toLowerCase();
+	if (provider === "relay") return `relay:${originOf(normalizeRelayURL(args?.RelayURL ?? ""))}`;
+	const customId = parseProviderId(provider);
+	if (customId) return `custom:${customId}:${originOf(args?.[customName(customId, "URL")] ?? "")}`;
+	return provider;
+}
 
 /**
  * 模块模板把每个值都包成 Key="值"，并用 & 连接。
@@ -226,6 +244,9 @@ export function resolveConfig(args) {
 		...(search && { serverTools: search.tools }),
 		maxTokens: maxTokens > 0 ? maxTokens : undefined,
 		timeout: Math.min(TIMEOUT.max, Math.max(TIMEOUT.min, Number.parseInt(text("Timeout"), 10) || TIMEOUT.default)),
+		sessionTTL: resolveSessionTTL(args),
+		saveSessionImages: text("SaveSessionImages") === "1",
+		sessionScope: sessionScopeOf(args),
 		policy: text("Policy") || undefined,
 		system: text("SystemPrompt") || defaultSystemPrompt(image?.ok === true),
 		composePrompt: text("ComposePrompt") || DEFAULT_COMPOSE_PROMPT,

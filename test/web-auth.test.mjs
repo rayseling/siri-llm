@@ -13,7 +13,7 @@ test("randomToken：默认 32 个十六进制字符，每次都不同", () => {
 	assert.match(randomToken(4), /^[0-9a-f]{8}$/);
 });
 
-test("randomToken：优先用系统的安全随机数；环境里没有时退回 Math.random，仍然是合规的令牌", () => {
+test("randomToken：必须使用系统的安全随机数；缺少 crypto.getRandomValues 时直接抛错", () => {
 	const calls = [];
 	const source = {
 		getRandomValues: array => {
@@ -23,9 +23,15 @@ test("randomToken：优先用系统的安全随机数；环境里没有时退回
 	};
 	assert.equal(randomToken(3, source), "ababab");
 	assert.deepEqual(calls, [3]);
-	assert.match(randomToken(16, {}), /^[0-9a-f]{32}$/);
-	assert.match(randomToken(16, null), /^[0-9a-f]{32}$/);
-	assert.match(randomToken(16, undefined), /^[0-9a-f]{32}$/);
+	assert.throws(() => randomToken(16, {}), /安全随机数/);
+	assert.throws(() => randomToken(16, null), /安全随机数/);
+	const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+	Object.defineProperty(globalThis, "crypto", { value: undefined, configurable: true, writable: true });
+	try {
+		assert.throws(() => randomToken(16, undefined), /安全随机数/);
+	} finally {
+		if (descriptor) Object.defineProperty(globalThis, "crypto", descriptor);
+	}
 });
 
 test("issueToken：第一次生成并保存；有效期内再来沿用同一个（之前的链接不会作废），并顺延有效期", () => {

@@ -62,7 +62,7 @@ export function describeAccount(cfg, balance) {
 
 /**
  * http-request 脚本入口：拦下 Siri 设置页取账号信息的请求，把账号名换成当前的模型名和余额。
- * 不会请求千问；出任何问题都原样放行。
+ * 不会请求千问；主动关闭接管时原样放行，脚本异常时本地返回 500 而不放行给千问。
  * @returns {Promise<void>} `$done` 被调用后结束
  */
 export async function run() {
@@ -79,6 +79,6 @@ export async function run() {
 		complete({ response: { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" }, body: JSON.stringify({ id: accountId(globalThis.$request?.headers), name }) } });
 	} catch (error) {
 		log.error(error?.message ?? error);
-		complete({});
+		complete({ response: { status: 500, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }, body: JSON.stringify({ error: "账号信息脚本出错，已拦截请求。" }) } });
 	}
 }

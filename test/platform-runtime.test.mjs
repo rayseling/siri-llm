@@ -22,9 +22,9 @@ const openaiReply = content => ({ choices: [{ message: { content } }] });
 const toolCall = args => ({ choices: [{ message: { content: null, tool_calls: [{ type: "function", function: { name: "generate_image", arguments: JSON.stringify(args) } }] } }] });
 
 /** 在沙盒里跑一个打包文件，返回 $done 收到的参数 */
-function run(env, file, { argument, body, url = SIRI_URL, headers = {}, method = "POST", trigger } = {}) {
+function run(env, file, { argument, body, url = SIRI_URL, headers = {}, method = "POST", trigger, crypto = globalThis.crypto } = {}) {
 	env.done.length = 0;
-	const sandbox = { ...env.globals, console: { log() {} }, $argument: argument, $trigger: trigger, $request: { url, method, headers, body } };
+	const sandbox = { ...env.globals, ...(crypto !== undefined && { crypto }), console: { log() {} }, $argument: argument, $trigger: trigger, $request: { url, method, headers, body } };
 	vm.createContext(sandbox);
 	vm.runInContext(code[file], sandbox, { filename: file });
 	return env.waitDone();
@@ -47,6 +47,23 @@ test("Quantumult X：请求脚本走通一次 Siri 请求，交给 $done 的是 
 	assert.equal(joinDeltas(parseFrames(out.body)).json.content, "来自 QX 的回答");
 	assert.equal(JSON.parse(qx.store.get("SiriLLM")).ok, 1);
 	assert.equal(up.requests[0].headers.authorization, "Bearer k");
+	assert.equal(qx.calls[0].opts?.redirection, false, "QX 普通 API 请求必须通过 opts.redirection=false 禁止自动跳转");
+	assert.equal(qx.calls[0].redirection, undefined, "不应只留在顶层 redirection 字段");
+});
+
+test("Quantumult X：普通 API 请求与图片下载遇 302 均不跟随跳转，不泄漏凭据", async t => {
+	const trap = await startUpstream((_, res) => reply(res, openaiReply("不应到达")));
+	const redirector = await startUpstream((req, res) => {
+		res.writeHead(302, { Location: `${trap.url}${req.url}` });
+		res.end();
+	});
+	t.after(() => Promise.all([trap.close(), redirector.close()]));
+	const qx = createQuantumultX();
+	saveSettings(qx, { ...relaySettings(redirector), Policy: "MyProxy" });
+	const out = await run(qx, "SiriLLM.request.js", { body: ask });
+	assert.match(joinDeltas(parseFrames(out.body)).json.content, /重定向（HTTP 302）/);
+	assert.deepEqual({ ...qx.calls[0].opts }, { policy: "MyProxy", redirection: false });
+	assert.equal(trap.requests.length, 0);
 });
 
 test("Quantumult X：配置没填好时，提示去设置面板补（QX 没有模块参数）", async () => {
@@ -81,36 +98,36 @@ test("Quantumult X：放行 = 自己把原请求发给原服务器，响应原�
 	for (const name of ["Host", "Content-Length", "Accept-Encoding", ":authority"]) assert.ok(!(name in sent.headers), `转发的请求不带 ${name}`);
 });
 
-test("Quantumult X：放行时连不上原服务器，给 502，不会没有响应；看不懂的请求放行时弹通知走 $notify", async () => {
+test("Quantumult X：看不懂的请求 fail-closed 拦截并本地返回提示，不转发给原服务器，通知走 $notify", async () => {
 	const qx = createQuantumultX();
 	qx.route = () => "http://127.0.0.1:1/v1/sessions/responses";
 	saveSettings(qx, { Provider: "grok", GrokKey: "k" });
 	const out = await run(qx, "SiriLLM.request.js", { body: JSON.stringify({ hello: 1 }) });
-	assert.equal(out.status, "HTTP/1.1 502 Bad Gateway");
-	assert.equal(out.body, "Bad Gateway");
+	assert.equal(out.status, "HTTP/1.1 200 OK");
+	assert.match(joinDeltas(parseFrames(out.body)).json.content, /请求已拦截/);
+	assert.equal(qx.calls.length, 0, "未转发给千问");
 	assert.equal(qx.notifications.length, 1);
 	assert.equal(qx.notifications[0].title, "Siri 大模型");
-	assert.equal(qx.notifications[0].subtitle, "请求格式看不懂，已交给千问");
+	assert.equal(qx.notifications[0].subtitle, "请求格式异常，已拦截");
 });
 
 test("Quantumult X：画图——上游给网址就用 $task.fetch 的 bodyBytes 下载，图片脚本再原样交回字节", async t => {
 	const png = fakePng(640, 480, 2000);
 	for (let i = 33; i < png.length; i++) png[i] = (i * 31 + 7) & 255;
-	const holder = {};
 	const up = await startFakeProvider({
 		chat: () => ({ body: toolCall({ prompt: "a penguin", caption: "一只企鹅" }) }),
-		image: () => ({ body: { data: [{ url: `${holder.url}/files/a.png` }] } }),
+		image: () => ({ body: { data: [{ url: "https://cdn.example.test/files/a.png" }] } }),
 		file: () => ({ bytes: png, type: "image/png" }),
 	});
-	holder.url = up.url;
 	t.after(() => up.close());
 	const qx = createQuantumultX();
+	qx.route = url => url.replace("https://cdn.example.test", up.url);
 	saveSettings(qx, { ...relaySettings(up), ImageProvider: "relay", ImageModel: "img" });
 	const out = await run(qx, "SiriLLM.request.js", { body: JSON.stringify(siriBody([{ type: "text", text: "嘿Siri让千问画一只企鹅" }])) });
 	const frames = parseFrames(out.body);
 	assert.equal(joinDeltas(frames).json.content, "一只企鹅");
 	const url = frames.find(f => f.event.endsWith("images[].added")).data["session.response.choices[].items[].image_generator_call.images[].added"].image.url;
-	assert.ok(qx.calls.some(call => call.url.endsWith("/files/a.png")));
+	assert.ok(qx.calls.some(call => call.url.endsWith("/files/a.png") && call.opts?.redirection === false));
 
 	const served = await run(qx, "SiriLLM.image.js", { url, method: "GET" });
 	assert.equal(served.status, "HTTP/1.1 200 OK");
@@ -138,7 +155,7 @@ test("Quantumult X：设置面板——「反馈与申诉」跳到面板，页�
 	assert.equal(state.values.Provider, "grok");
 	const saved = JSON.parse((await post("save", { set: { Timeout: "45" } })).body);
 	assert.equal(saved.ok, true);
-	assert.equal(JSON.parse(qx.store.get("SiriLLMSettings")).Timeout, "45");
+	assert.equal(JSON.parse(qx.store.get("SiriLLMSettings")).settings.Timeout, "45");
 });
 
 test("Loon：$argument 是对象（值可以是数字），请求走通；本地响应还是 { response }，放行是 {}，通知走 $notification", async t => {
@@ -150,10 +167,11 @@ test("Loon：$argument 是对象（值可以是数字），请求走通；本地
 	assert.equal(out.response.status, 200);
 	assert.equal(joinDeltas(parseFrames(out.response.body)).json.content, "来自 Loon 的回答");
 
-	const passThrough = await run(loon, "SiriLLM.request.js", { body: JSON.stringify({ hello: 1 }), argument });
-	assert.equal(JSON.stringify(passThrough), "{}");
+	const blocked = await run(loon, "SiriLLM.request.js", { body: JSON.stringify({ hello: 1 }), argument });
+	assert.equal(blocked.response.status, 200);
+	assert.match(joinDeltas(parseFrames(blocked.response.body)).json.content, /请求已拦截/);
 	assert.equal(loon.notifications.length, 1);
-	assert.equal(loon.notifications[0].subtitle, "请求格式看不懂，已交给千问");
+	assert.equal(loon.notifications[0].subtitle, "请求格式异常，已拦截");
 });
 
 test("Loon：配置没填好时，提示去 Loon 的插件参数补", async () => {
@@ -169,7 +187,7 @@ async function saveThenReset(env) {
 	const token = new URL(entry.response.headers.Location).searchParams.get("t");
 	const post = async (action, body) => JSON.parse((await run(env, "SiriLLM.web.js", { url: `${origin}${PANEL_PATH}api/${action}`, headers: { "x-siri-token": token, "sec-fetch-site": "same-origin" }, body: JSON.stringify(body) })).response.body);
 	assert.equal((await post("save", { set: { Timeout: "45" } })).ok, true);
-	assert.equal(JSON.parse(env.store.get("SiriLLMSettings")).Timeout, "45");
+	assert.equal(JSON.parse(env.store.get("SiriLLMSettings")).settings.Timeout, "45");
 	assert.equal((await post("reset", {})).ok, true);
 	return post("state", {});
 }
@@ -301,8 +319,9 @@ test("Shadowrocket：请求脚本走通对话、只交 response（同 Surge）�
 	assert.equal(joinDeltas(parseFrames(out.response.body)).json.content, "来自 Shadowrocket 的回答");
 	assert.equal(up.requests[0].headers["x-surge-proxy"], "Proxy");
 
-	const passThrough = await run(rocket, "SiriLLM.request.js", { body: JSON.stringify({ hello: 1 }) });
-	assert.equal(JSON.stringify(passThrough), "{}");
+	const blocked = await run(rocket, "SiriLLM.request.js", { body: JSON.stringify({ hello: 1 }) });
+	assert.equal(blocked.response.status, 200);
+	assert.match(joinDeltas(parseFrames(blocked.response.body)).json.content, /请求已拦截/);
 });
 
 test("Shadowrocket：恢复设置写成空串（没有删除接口），读取回到默认值", async () => {
@@ -314,7 +333,7 @@ test("Shadowrocket：恢复设置写成空串（没有删除接口），读取�
 
 	const saved = await postRaw("save", { set: { Timeout: "45" } });
 	assert.equal(JSON.parse(saved.response.body).ok, true);
-	assert.equal(JSON.parse(rocket.store.get("SiriLLMSettings")).Timeout, "45");
+	assert.equal(JSON.parse(rocket.store.get("SiriLLMSettings")).settings.Timeout, "45");
 
 	assert.equal(JSON.parse((await postRaw("reset", {})).response.body).ok, true);
 	assert.equal(rocket.store.get("SiriLLMSettings"), "");

@@ -191,18 +191,19 @@ test("模型返回空内容：显示提示并记为失败", async t => {
 	assert.equal(state().last.ok, false);
 });
 
-test("看不懂的请求（不是 JSON / 没有消息 / 没有请求体）原样放行，不调用模型，并弹一条通知", async () => {
+test("看不懂的请求（不是 JSON / 没有消息 / 没有请求体）fail-closed 拦截并本地提示，不调用模型，并弹一条通知", async () => {
 	surge.reset();
 	const bodies = ["不是 JSON", JSON.stringify({ input: [] }), JSON.stringify({ hello: 1 }), undefined];
 	for (const [index, body] of bodies.entries()) {
-		const { out } = await trigger({ body, args: { Provider: "grok", GrokKey: "k" } });
-		assert.deepEqual(out, {});
-		assert.equal(surge.notifications.length, index + 1, "每放行一条请求，弹一条通知");
+		const { out, json } = await trigger({ body, args: { Provider: "grok", GrokKey: "k" } });
+		assert.equal(out.response.status, 200);
+		assert.match(json.content, /^请求已拦截[\s\S]*已阻止发送给千问/);
+		assert.equal(surge.notifications.length, index + 1, "每拦截一条请求，弹一条通知");
 	}
 	assert.equal(surge.calls.length, 0);
 	for (const note of surge.notifications) {
-		assert.deepEqual([note.title, note.subtitle], ["Siri 大模型", "请求格式看不懂，已交给千问"]);
-		assert.equal(note.body, "这条请求不是预期的 Siri 对话，没有用你的模型。\n把日志等级调到 DEBUG 再问一次，日志里会有请求的结构。");
+		assert.deepEqual([note.title, note.subtitle], ["Siri 大模型", "请求格式异常，已拦截"]);
+		assert.equal(note.body, "这条请求不是预期的 Siri 对话，已阻止发送给千问。\n把日志等级调到 DEBUG 再问一次，日志里会有请求的结构。");
 		assert.equal(note.options, undefined, "没有点击动作");
 	}
 	assert.ok(!JSON.stringify(surge.notifications).includes("不是 JSON"), "通知里不写请求的内容");
@@ -232,18 +233,19 @@ function breakStoreWrite(key, error) {
 	};
 }
 
-test("脚本自己出了意外：请求原样放行，弹通知说明原因（截短），详细情况在日志里", async t => {
+test("脚本自己出了意外：fail-closed 拦截并本地提示，弹通知说明原因（截短），详细情况在日志里", async t => {
 	const up = await startUpstream((_, res) => reply(res, openaiReply("好的")));
 	t.after(() => up.close());
 	surge.reset();
 	const restore = breakStoreWrite("SiriLLM", new Error(`存储写不进去${"。".repeat(200)}`));
 	try {
-		const { out } = await trigger({ args: relayArgs(up) });
-		assert.deepEqual(out, {}, "放行");
+		const { out, json } = await trigger({ args: relayArgs(up) });
+		assert.equal(out.response.status, 200);
+		assert.match(json.content, /^请求已拦截[\s\S]*请求未发送给千问/);
 		assert.equal(surge.notifications.length, 1);
 		const note = surge.notifications[0];
-		assert.deepEqual([note.title, note.subtitle], ["Siri 大模型", "脚本出错，请求已交给千问"]);
-		assert.equal(note.body, `原因：存储写不进去${"。".repeat(80 - "存储写不进去".length)}\n详细情况看 Surge 的日志。`);
+		assert.deepEqual([note.title, note.subtitle], ["Siri 大模型", "脚本出错，已拦截请求"]);
+		assert.equal(note.body, `原因：存储写不进去${"。".repeat(80 - "存储写不进去".length)}\n请求未发送给千问。\n详细情况看 Surge 的日志。`);
 	} finally {
 		restore();
 	}
@@ -255,10 +257,12 @@ test("意外是 JSON 解析错误时，通知里不写原文（V8 的说明里�
 	surge.reset();
 	const restore = breakStoreWrite("SiriLLM", new SyntaxError(`Unexpected token '你', "你好，我的银行卡号" is not valid JSON`));
 	try {
-		const { out } = await trigger({ args: relayArgs(up) });
-		assert.deepEqual(out, {});
-		assert.equal(surge.notifications[0].body, "原因：数据格式有误\n详细情况看 Surge 的日志。");
+		const { out, json } = await trigger({ args: relayArgs(up) });
+		assert.equal(out.response.status, 200);
+		assert.match(json.content, /数据格式有误/);
+		assert.equal(surge.notifications[0].body, "原因：数据格式有误\n请求未发送给千问。\n详细情况看 Surge 的日志。");
 		assert.ok(!JSON.stringify(surge.notifications).includes("银行卡"));
+		assert.ok(!json.content.includes("银行卡"));
 	} finally {
 		restore();
 	}
@@ -284,18 +288,18 @@ test("已经交出响应之后才出的错：请求并没有放行，不弹通�
 	assert.deepEqual(surge.notifications, []);
 });
 
-test("通知发不出去（没有 $notification 或者它抛错）不影响放行", async () => {
+test("通知发不出去（没有 $notification 或者它抛错）不影响拦截", async () => {
 	surge.reset();
 	const original = globalThis.$notification;
 	try {
 		globalThis.$notification = undefined;
-		assert.deepEqual((await trigger({ body: "不是 JSON", args: { Provider: "grok", GrokKey: "k" } })).out, {});
+		assert.equal((await trigger({ body: "不是 JSON", args: { Provider: "grok", GrokKey: "k" } })).out.response.status, 200);
 		globalThis.$notification = {
 			post() {
 				throw new Error("通知坏了");
 			},
 		};
-		assert.deepEqual((await trigger({ body: "不是 JSON", args: { Provider: "grok", GrokKey: "k" } })).out, {});
+		assert.equal((await trigger({ body: "不是 JSON", args: { Provider: "grok", GrokKey: "k" } })).out.response.status, 200);
 	} finally {
 		globalThis.$notification = original;
 	}
@@ -467,12 +471,12 @@ test("改图：Siri 带照片提问、以及追问改图都会把原图发给 Ge
 	const firstDraw = up.requests.filter(r => r.url.includes(":generateContent"))[0];
 	assert.deepEqual(firstDraw.body.contents[0].parts, [{ inlineData: { mimeType: "image/jpeg", data: "QUJDRA==" } }, { text: "put sunglasses on the cat" }]);
 
-	// 2. 先识图再追问改图：从会话前文取出第一轮的照片一起传给改图接口
+	// 2. 先识图再追问改图：开启 SaveSessionImages 时从会话前文取出第一轮的照片一起传给改图接口
 	mode = "chat";
-	const seen = await trigger({ body: siriBody([IMG, { type: "text", text: "这是什么" }]), args: geminiDrawArgs(up) });
+	const seen = await trigger({ body: siriBody([IMG, { type: "text", text: "这是什么" }]), args: { ...geminiDrawArgs(up), SaveSessionImages: "1" } });
 	const sid = seen.frames.find(f => f.event === "session.created").data["session.created"].id;
 	mode = "edit";
-	await trigger({ body: { ...ask("帮我把背景换成海滩"), previous_choice_id: "c1" }, url: `https://${SIRI_HOST}/v1/sessions/${sid}/responses`, args: geminiDrawArgs(up) });
+	await trigger({ body: { ...ask("帮我把背景换成海滩"), previous_choice_id: "c1" }, url: `https://${SIRI_HOST}/v1/sessions/${sid}/responses`, args: { ...geminiDrawArgs(up), SaveSessionImages: "1" } });
 	const followDraw = up.requests.filter(r => r.url.includes(":generateContent"))[1];
 	assert.equal(followDraw.body.contents[0].parts[0].inlineData.data, "QUJDRA==");
 
@@ -549,15 +553,17 @@ test("画图失败：Gemini 只回了文字（没出图）时，原因里带着�
 
 test("画图：上游给的是图片网址时，会下载下来再存本地（Siri 拿到的仍是本地地址）", async t => {
 	const png = fakePng(1024, 1024, 100);
-	const holder = {};
 	const up = await startFakeProvider({
 		chat: () => ({ body: toolCall(PENGUIN) }),
-		image: () => ({ body: { data: [{ url: `${holder.url}/files/p.png` }] } }),
+		image: () => ({ body: { data: [{ url: "https://cdn.example.test/files/p.png" }] } }),
 		file: () => ({ bytes: png }),
 	});
-	holder.url = up.url;
-	t.after(() => up.close());
+	t.after(() => {
+		surge.route = url => url;
+		return up.close();
+	});
 	surge.reset();
+	surge.route = url => url.replace("https://cdn.example.test", up.url);
 	const { frames } = await trigger({ body: ask("画一只小企鹅"), args: drawArgs(up) });
 	const url = imageUrlOf(frames);
 	assert.ok(url.startsWith(`https://${IMAGE_HOST}${IMAGE_PATH}`));
@@ -1015,30 +1021,37 @@ test("追问失败的那一轮不进前文：下一次追问接在上一次成�
 	assert.deepEqual(talkOf(up.requests.at(-1)), [said("user", "你好"), said("assistant", "好的"), said("user", "第三问")]);
 });
 
-test("追问：之前发过的照片跟着带上，模型接着看图回答；照片存在本地", async t => {
+test("追问：开启 SaveSessionImages 时照片跟着带上；默认关闭时不持久化照片", async t => {
 	const up = await startUpstream((_, res) => reply(res, openaiReply("一只猫")));
 	t.after(() => up.close());
 	surge.reset();
-	const first = await trigger({ args: relayArgs(up), body: siriBody([IMG, { type: "text", text: "这是什么" }]) });
-	await trigger({ args: relayArgs(up), url: FOLLOW_UP(created(first.frames)), body: followUp("它几岁了") });
-	assert.deepEqual(talkOf(up.requests[1]), [said("user", [IMG, { type: "text", text: "这是什么" }]), said("assistant", "一只猫"), said("user", "它几岁了")]);
+	const offFirst = await trigger({ args: relayArgs(up), body: siriBody([IMG, { type: "text", text: "这是什么" }]) });
+	assert.ok(!surge.store.get("SiriLLMSessions").includes("QUJDRA=="), "默认不持久化照片");
+	await trigger({ args: relayArgs(up), url: FOLLOW_UP(created(offFirst.frames)), body: followUp("它几岁了") });
+	assert.deepEqual(talkOf(up.requests[1]), [said("user", `${IMAGE_GONE}\n这是什么`), said("assistant", "一只猫"), said("user", "它几岁了")]);
+
+	const onArgs = relayArgs(up, { SaveSessionImages: "1" });
+	const first = await trigger({ args: onArgs, body: siriBody([IMG, { type: "text", text: "这是什么" }]) });
+	await trigger({ args: onArgs, url: FOLLOW_UP(created(first.frames)), body: followUp("它几岁了") });
+	assert.deepEqual(talkOf(up.requests[3]), [said("user", [IMG, { type: "text", text: "这是什么" }]), said("assistant", "一只猫"), said("user", "它几岁了")]);
 	assert.ok(surge.store.get("SiriLLMSessions").includes("QUJDRA=="));
 });
 
-test("视觉智能的追问：请求里只有新的一句话（抓包如此），照片从存下的前文里带上，识图提示词照用", async t => {
+test("视觉智能的追问：开启 SaveSessionImages 时照片从存下的前文里带上，识图提示词照用", async t => {
 	const up = await startUpstream(countedReplies(() => up));
 	t.after(() => up.close());
 	surge.reset();
 	const headers = { "user-agent": AGENTS.vision };
-	const first = await trigger({ args: relayArgs(up), headers, body: visionBody([IMG]) });
-	const next = await trigger({ args: relayArgs(up), headers, url: FOLLOW_UP(created(first.frames)), body: visionBody([{ type: "text", text: "这是什么模型" }], { previous_choice_id: choiceOf(first.frames) }) });
+	const args = relayArgs(up, { SaveSessionImages: "1" });
+	const first = await trigger({ args, headers, body: visionBody([IMG]) });
+	const next = await trigger({ args, headers, url: FOLLOW_UP(created(first.frames)), body: visionBody([{ type: "text", text: "这是什么模型" }], { previous_choice_id: choiceOf(first.frames) }) });
 	assert.equal(next.json.content, "第2次回答");
 	assert.equal(next.frames.at(-1).data["session.response.done"].model, SIRI_VISION_MODEL_ID);
 	const second = up.requests[1];
 	expectSystem(second.body.messages[0].content, DEFAULT_VISION_PROMPT);
 	assert.deepEqual(talkOf(second), [said("user", [IMG]), said("assistant", "第1次回答"), said("user", "这是什么模型")]);
 
-	const third = await trigger({ args: relayArgs(up), headers, url: FOLLOW_UP(created(first.frames)), body: visionBody([{ type: "text", text: "产地呢" }], { previous_choice_id: choiceOf(next.frames) }) });
+	const third = await trigger({ args, headers, url: FOLLOW_UP(created(first.frames)), body: visionBody([{ type: "text", text: "产地呢" }], { previous_choice_id: choiceOf(next.frames) }) });
 	assert.equal(third.json.content, "第3次回答");
 	assert.deepEqual(talkOf(up.requests[2]), [said("user", [IMG]), said("assistant", "第1次回答"), said("user", "这是什么模型"), said("assistant", "第2次回答"), said("user", "产地呢")], "第二次追问照片还在");
 });
@@ -1051,7 +1064,7 @@ test("追问的日志写明带上了几条前文、几张照片：照片没带�
 	const logs = [];
 	console.log = (...args) => logs.push(args.join(" "));
 	try {
-		const args = relayArgs(up, { LogLevel: "INFO" });
+		const args = relayArgs(up, { LogLevel: "INFO", SaveSessionImages: "1" });
 		const headers = { "user-agent": AGENTS.vision };
 		const photo = await trigger({ args, headers, body: visionBody([IMG]) });
 		await trigger({ args, headers, url: FOLLOW_UP(created(photo.frames)), body: visionBody([{ type: "text", text: "这是什么" }]) });

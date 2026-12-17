@@ -4,7 +4,7 @@ import { IMAGE_HOST, IMAGE_PATH, USER_AGENT } from "./constants.mjs";
 import { headerOf } from "./headers.mjs";
 import { UpstreamError, endpoint, errorMessage, failureText, fetchWithRetry, mergeHeaders, notJsonError } from "./llm.mjs";
 import { CHUNK_CHARS, MAX_CHUNKS, saveImage } from "./state.mjs";
-import { GEMINI_ROOT, isGeminiURL, isOpenAIURL, isXAIURL } from "./urls.mjs";
+import { GEMINI_ROOT, checkRemoteImageURL, isGeminiURL, isOpenAIURL, isXAIURL } from "./urls.mjs";
 
 /** 图片原文件的大小上限：最多 MAX_CHUNKS 块，每块 CHUNK_CHARS 个 base64 字符（3 字节变 4 个字符） */
 export const MAX_IMAGE_BYTES = (MAX_CHUNKS * CHUNK_CHARS * 3) / 4;
@@ -129,6 +129,7 @@ function geminiImage(json) {
  * @throws {UpstreamError} 状态码不是 2xx、返回里没有图片时
  */
 export function parseImageResponse(status, body, contentType) {
+	if (status >= 300 && status < 400) throw new UpstreamError(`上游返回重定向（HTTP ${status}），已阻止自动跳转以保护凭据，请填写最终地址。`, status);
 	if (status < 200 || status >= 300) throw new UpstreamError(`上游返回 ${status}：${errorMessage(body)}`, status);
 	let json;
 	try {
@@ -153,12 +154,15 @@ export function parseImageResponse(status, body, contentType) {
  * @throws {UpstreamError} 下载失败时
  */
 async function downloadImage(url, { timeout, policy }) {
+	const problem = checkRemoteImageURL(url);
+	if (problem) throw new UpstreamError(`下载图片失败：${problem}`);
 	let response;
 	try {
-		response = await fetchWithRetry({ url, method: "GET", headers: { Accept: "image/*", "User-Agent": USER_AGENT }, timeout, "binary-mode": true, ...(policy && { policy }) });
+		response = await fetchWithRetry({ url, method: "GET", headers: { Accept: "image/*", "User-Agent": USER_AGENT }, timeout, "binary-mode": true, redirection: false, ...(policy && { policy }) });
 	} catch (error) {
 		throw new UpstreamError(`下载图片失败：${failureText(error)}`);
 	}
+	if (response.status >= 300 && response.status < 400) throw new UpstreamError(`下载图片失败：图片地址返回重定向（HTTP ${response.status}），已阻止自动跳转。`, response.status);
 	if (response.status < 200 || response.status >= 300) throw new UpstreamError(`下载图片失败：HTTP ${response.status}`, response.status);
 	const data = response.bodyBytes ?? response.body;
 	if (!ArrayBuffer.isView(data)) throw new UpstreamError("下载图片失败：拿到的不是图片数据。");
@@ -177,7 +181,7 @@ async function requestImage(image, prompt, { timeout, policy, images = [] }) {
 	const request = buildImageRequest(image, prompt, images);
 	let response;
 	try {
-		response = await fetchWithRetry({ ...request, method: "POST", timeout, ...(policy && { policy }) });
+		response = await fetchWithRetry({ ...request, method: "POST", timeout, redirection: false, ...(policy && { policy }) });
 	} catch (error) {
 		throw new UpstreamError(`连不上画图服务：${failureText(error)}`);
 	}

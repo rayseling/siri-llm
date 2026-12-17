@@ -1,6 +1,6 @@
 import { secondsLeft } from "./budget.mjs";
 import { BLANK_REFINEMENTS, composeSystem, splitCompose } from "./compose.mjs";
-import { resolveConfig } from "./config.mjs";
+import { resolveConfig, resolveSessionTTL, sessionScopeOf } from "./config.mjs";
 import { FEATURE_NAMES, identifyFeature, isEnabled } from "./features.mjs";
 import { headerOf } from "./headers.mjs";
 import { IMAGE_TOOL, canEditImages, generateImage, publishImage, sourceImages } from "./image.mjs";
@@ -8,7 +8,7 @@ import { callModel, imageRejected, toolsRejected } from "./llm.mjs";
 import { complete, log, setLogLevel } from "./log.mjs";
 import { notify } from "./notify.mjs";
 import { APP, FIX_HINT, PARAMS } from "./platform.mjs";
-import { recallConversation, rememberConversation } from "./session.mjs";
+import { clearSessions, getSessionVersion, recallConversation, rememberConversation } from "./session.mjs";
 import { loadArgs } from "./settings.mjs";
 import { IMAGE_GONE, SIRI_VISION_MODEL_ID, buildComposeBody, buildSiriBody, buildSiriImageBody, deriveSummary, describeShape, detectRequest, newSessionId, parseSiriRequest, sessionIdOf, stripImages, userText } from "./siri.mjs";
 import { recordPass, recordRequest } from "./state.mjs";
@@ -39,7 +39,7 @@ const ACTION = { chat: "对话", compose: "创作", vision: "视觉" };
 const safeReason = error => (error instanceof SyntaxError ? "数据格式有误" : reasonOf(error).slice(0, 80));
 
 /**
- * 这条请求没有用上你的模型、原样交给了千问：弹一条通知告诉你。
+ * 请求因格式异常或脚本出错被本地拦截（未发送给千问）时，弹一条通知告诉你。
  * @param {string} subtitle 一句话说明发生了什么
  * @param {string} body 补充说明
  */
@@ -179,17 +179,29 @@ async function converse(cfg, messages, started) {
  * 前文要从自己存的对话里取回来，接在新的话前面；第一次提问就新开一个会话号。
  * @param {string|undefined} url `$request.url`
  * @param {object[]} asked 请求里的内部消息
+ * @param {{ttlMs:number,scope:string,saveImages:boolean}|null} sessionOpts 会话读取选项（含 TTL、隔离 scope 与是否保留照片）
  * @returns {{session:{id:string,resumed:boolean},messages:object[]}} 会话，以及要发给模型的完整消息
  */
-function openSession(url, asked) {
+function openSession(url, asked, sessionOpts) {
 	const id = sessionIdOf(url);
 	if (!id) return { session: { id: newSessionId(), resumed: false }, messages: asked };
 	// 请求里已经带着之前的回答，说明发来的就是完整的对话，不用再接
-	const before = asked.some(message => message.role === "assistant") ? [] : recallConversation(id);
+	const before = asked.some(message => message.role === "assistant") ? [] : recallConversation(id, sessionOpts);
 	const photos = before.flatMap(message => message.parts).filter(part => part.type === "image").length;
 	if (before.length) log.info(`追问：带上前文 ${before.length} 条，照片 ${photos} 张`);
-	else log.warn("追问：没找到这段对话的前文（已过期或没存下来），只按这一句回答");
+	else if (sessionOpts?.ttlMs === 0) log.info("追问：已关闭上下文保留（SessionTTL=0），只按这一句回答");
+	else log.warn("追问：没找到这段对话的前文（已过期、已切换服务商或没存下来），只按这一句回答");
 	return { session: { id, resumed: true }, messages: [...before, ...asked] };
+}
+
+/** 拦截请求并返回本地错误文本；无法构造正常响应时终止连接（fail-closed，绝不放行给千问） */
+function blockLocally(finish, text, summary = "请求已拦截", session) {
+	try {
+		const body = buildSiriBody({ text, continueUrl: FALLBACK_SITE, summary, session: session ?? { id: newSessionId(), resumed: false } });
+		finish({ response: { status: 200, headers: SSE_HEADERS, body } });
+	} catch {
+		finish({ abort: true });
+	}
 }
 
 /**
@@ -206,11 +218,12 @@ function buildBody({ mode, feature, contentKey, outcome, messages, continueUrl, 
 
 /**
  * http-request 脚本入口：拦下 Siri 发往千问的请求，改调你配置的模型，再按千问的格式把结果交给 Siri。
- * 任何环节出错都保证只调用一次 `$done`：看不懂的请求原样放行（同时弹一条通知），其余错误显示在 Siri 的回答里。
+ * 任何环节出错都保证只调用一次 `$done`：仅用户主动关闭接管时原样放行；看不懂的请求或脚本异常均 fail-closed 本地拦截（无法构造响应时 abort）。
  * @returns {Promise<void>} `$done` 被调用后结束
  */
 export async function run() {
 	let finished = false;
+	let activeSession;
 	const finish = payload => {
 		if (finished) return;
 		finished = true;
@@ -219,11 +232,14 @@ export async function run() {
 	try {
 		const args = loadArgs();
 		setLogLevel(args.LogLevel);
+		// SessionTTL=0 与面板行为统一：在读取配置后立即清除已有本地历史并递增版本号，即使后续格式异常或接管已关闭提前返回
+		const clearedOnStart = resolveSessionTTL(args) === 0;
+		if (clearedOnStart) clearSessions();
 		const request = readRequest(globalThis.$request?.body, globalThis.$request?.headers);
 		if (!request) {
-			log.warn("请求体不是预期的 Siri 格式，已原样放行");
-			notifyPassThrough("请求格式看不懂，已交给千问", lines("这条请求不是预期的 Siri 对话，没有用你的模型。", "把日志等级调到 DEBUG 再问一次，日志里会有请求的结构。"));
-			return finish({});
+			log.warn("请求体不是预期的 Siri 格式，已拦截（未放行给千问）");
+			notifyPassThrough("请求格式异常，已拦截", lines("这条请求不是预期的 Siri 对话，已阻止发送给千问。", "把日志等级调到 DEBUG 再问一次，日志里会有请求的结构。"));
+			return blockLocally(finish, lines("请求已拦截", "原因：请求格式不是预期的 Siri 对话，已阻止发送给千问。", "处理：把日志等级调到 DEBUG 再试一次，日志里会有请求的结构。"));
 		}
 
 		const { mode, contentKey, feature } = request;
@@ -232,18 +248,38 @@ export async function run() {
 			recordPass(feature);
 			return finish({});
 		}
-		const { session, messages } = openSession(globalThis.$request?.url, request.messages);
 		const cfg = resolveConfig(args);
+		const sessionVersion = cfg.ok ? getSessionVersion() : "";
+		const sessionOpts = cfg.ok ? { ttlMs: cfg.sessionTTL * 1000, scope: cfg.sessionScope, saveImages: cfg.saveSessionImages } : null;
+		const existingId = sessionIdOf(globalThis.$request?.url);
+		const { session, messages } = cfg.ok ? openSession(globalThis.$request?.url, request.messages, sessionOpts) : { session: { id: existingId || newSessionId(), resumed: Boolean(existingId) }, messages: request.messages };
+		activeSession = session;
 		const started = Date.now();
 		const outcome = cfg.ok ? await (mode === "compose" ? compose : feature === "vision" ? see : converse)(cfg, messages, started) : { ok: false, kind: "text", text: lines("还没配置好", `原因：${cfg.error}`, `处理：${FIX_HINT}`), error: cfg.error };
 		const ms = Date.now() - started;
 		recordRequest({ ok: outcome.ok, kind: outcome.kind, feature, provider: cfg.provider, label: cfg.label, model: cfg.model, ms, chars: outcome.text.length, error: outcome.error });
 		log.info(`${outcome.kind === "image" ? "绘图" : ACTION[feature]} ${cfg.label ?? "-"} ${cfg.model ?? "-"} ${outcome.ok ? "成功" : `失败：${outcome.error}`} · ${ms} 毫秒 · ${outcome.text.length} 字`);
 
-		if (outcome.ok) {
-			// 模型看不见照片就不存：存了也用不上，还占着本地存储
-			const talk = cfg.vision ? messages : stripImages(messages, IMAGE_GONE);
-			rememberConversation(session.id, [...talk, { role: "assistant", parts: [{ type: "text", text: outcome.text }] }]);
+		if (cfg.ok) {
+			// 等待模型期间可能已清除历史、关闭留存或切换服务商：写回前重读版本号与最新隐私配置
+			const latestArgs = loadArgs();
+			const latestTTL = resolveSessionTTL(latestArgs);
+			if (latestTTL === 0 && !clearedOnStart) clearSessions();
+			if (outcome.ok) {
+				const latestSaveImages = latestArgs.SaveSessionImages === "1";
+				const unchanged = !clearedOnStart && getSessionVersion() === sessionVersion && isEnabled(latestArgs, feature) && sessionScopeOf(latestArgs) === cfg.sessionScope && latestTTL > 0;
+				if (!unchanged) {
+					log.info("对话历史或隐私设置已在请求期间变更，跳过保存本次上下文");
+				} else {
+					const talk = cfg.vision && cfg.saveSessionImages && latestSaveImages ? messages : stripImages(messages, IMAGE_GONE);
+					rememberConversation(session.id, [...talk, { role: "assistant", parts: [{ type: "text", text: outcome.text }] }], {
+						ttlMs: latestTTL * 1000,
+						scope: cfg.sessionScope,
+						saveImages: latestSaveImages,
+						expectedVersion: sessionVersion,
+					});
+				}
+			}
 		}
 
 		const continueUrl = cfg.site || FALLBACK_SITE;
@@ -251,8 +287,11 @@ export async function run() {
 		finish({ response: { status: 200, headers: SSE_HEADERS, body } });
 	} catch (error) {
 		log.error(reasonOf(error));
-		// 已经交出响应之后才出的错，请求并没有放行，不用通知
-		if (!finished) notifyPassThrough("脚本出错，请求已交给千问", lines(`原因：${safeReason(error)}`, `详细情况看 ${APP} 的日志。`));
-		finish({});
+		// 已经交出响应之后才出的错，请求并没有放行，不用通知；否则 fail-closed 拦截
+		if (!finished) {
+			const reason = safeReason(error);
+			notifyPassThrough("脚本出错，已拦截请求", lines(`原因：${reason}`, "请求未发送给千问。", `详细情况看 ${APP} 的日志。`));
+			blockLocally(finish, lines("请求已拦截", `原因：脚本出错（${reason}），请求未发送给千问。`, `详细情况看 ${APP} 的日志。`), "请求已拦截", activeSession);
+		}
 	}
 }

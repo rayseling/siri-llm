@@ -169,30 +169,34 @@ test("generateImage：Google 拒绝或只回文字时，报出能看懂的原因
 	await assert.rejects(generateImage(geminiCfg("chat-only"), "p", { timeout: 5 }), /上游只回了文字，没有出图：我只会聊天/);
 });
 
-test("generateImage：上游给的是网址，就再下载一次（二进制模式）", async t => {
+test("generateImage：上游给的是网址，就再下载一次（二进制模式，仅限 HTTPS 公网地址并禁止自动重定向）", async t => {
 	const jpeg = fakeJpeg(512, 512);
-	const holder = {};
 	const up = await startFakeProvider({
-		image: () => ({ body: { data: [{ url: `${holder.url}/files/a.jpg` }] } }),
+		image: () => ({ body: { data: [{ url: "https://cdn.example.test/files/a.jpg" }] } }),
 		file: () => ({ bytes: jpeg, type: "image/jpeg" }),
 	});
-	holder.url = up.url;
-	t.after(() => up.close());
+	t.after(() => {
+		surge.route = url => url;
+		return up.close();
+	});
 	surge.reset();
+	surge.route = url => url.replace("https://cdn.example.test", up.url);
 	const bytes = await generateImage(imageCfg(`${up.url}/v1`), "p", { timeout: 5 });
 	assert.deepEqual([...bytes], [...jpeg]);
 	const download = surge.calls.at(-1);
-	assert.deepEqual([download.method, download["binary-mode"], download.headers.Accept], ["GET", true, "image/*"]);
+	assert.deepEqual([download.method, download["binary-mode"], download["auto-redirect"], download.headers.Accept], ["GET", true, false, "image/*"]);
 });
 
 test("generateImage：下载失败、上游报错、连不上、返回空图片都抛出中文信息", async t => {
-	const holder = {};
-	const up = await startFakeProvider({ image: () => ({ body: { data: [{ url: `${holder.url}/files/missing.png` }] } }), file: () => ({ status: 404, body: {} }) });
-	holder.url = up.url;
+	const up = await startFakeProvider({ image: () => ({ body: { data: [{ url: "https://cdn.example.test/files/missing.png" }] } }), file: () => ({ status: 404, body: {} }) });
 	const bad = await startFakeProvider({ image: () => ({ status: 401, body: { error: { message: "密钥无效" } } }) });
 	const empty = await startFakeProvider({ image: () => ({ body: { data: [{ b64_json: "=" }] } }) });
-	t.after(() => Promise.all([up.close(), bad.close(), empty.close()]));
+	t.after(() => {
+		surge.route = url => url;
+		return Promise.all([up.close(), bad.close(), empty.close()]);
+	});
 	surge.reset();
+	surge.route = url => url.replace("https://cdn.example.test", up.url);
 	await assert.rejects(generateImage(imageCfg(`${up.url}/v1`), "p", { timeout: 5 }), /下载图片失败：HTTP 404/);
 	await assert.rejects(generateImage(imageCfg(`${bad.url}/v1`), "p", { timeout: 5 }), /上游返回 401：密钥无效/);
 	await assert.rejects(generateImage(imageCfg(`${empty.url}/v1`), "p", { timeout: 5 }), /返回的图片是空的/);

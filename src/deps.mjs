@@ -27,15 +27,24 @@ export class Storage extends BaseStorage {
 	}
 }
 
-/** util 的 fetch；Quantumult X 要字节（binary-mode）时它会丢掉 bodyBytes，这里直接调 $task.fetch 取 */
+/** util 的 fetch：Quantumult X 补齐二进制 bodyBytes 与 opts.redirection（util 仅在 QX 读取 auto-redirect 而非 redirection） */
 export function fetch(request) {
-	if ($app !== "Quantumult X" || !request["binary-mode"]) return baseFetch(request);
-	const { url, method = "GET", headers, policy, timeout = 5 } = request;
-	return Promise.race([
-		globalThis.$task.fetch({ url, method, headers, ...(policy && { opts: { policy } }) }).then(
-			response => ({ ok: response.statusCode >= 200 && response.statusCode < 300, status: response.statusCode, headers: response.headers, bodyBytes: new Uint8Array(response.bodyBytes ?? 0) }),
-			reason => Promise.reject(reason?.error ?? reason),
-		),
-		new Promise((_, reject) => setTimeout(() => reject(new Error("请求超时")), timeout * 1000)),
-	]);
+	if ($app !== "Quantumult X") return baseFetch(request);
+	const hasRedirection = typeof request.redirection === "boolean";
+	if (request["binary-mode"]) {
+		const { url, method = "GET", headers, policy, timeout = 5, redirection } = request;
+		const opts = { ...request.opts, ...(policy && { policy }), ...(hasRedirection && { redirection }) };
+		return Promise.race([
+			globalThis.$task.fetch({ url, method, headers, ...(Object.keys(opts).length > 0 && { opts }) }).then(
+				response => ({ ok: response.statusCode >= 200 && response.statusCode < 300, status: response.statusCode, headers: response.headers, bodyBytes: new Uint8Array(response.bodyBytes ?? 0) }),
+				reason => Promise.reject(reason?.error ?? reason),
+			),
+			new Promise((_, reject) => setTimeout(() => reject(new Error("请求超时")), timeout * 1000)),
+		]);
+	}
+	if (hasRedirection) {
+		const { redirection, ...rest } = request;
+		return baseFetch({ ...rest, opts: { ...request.opts, redirection } });
+	}
+	return baseFetch(request);
 }

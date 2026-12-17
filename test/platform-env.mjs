@@ -46,7 +46,7 @@ export function createQuantumultX() {
 			if (!/^http:\/\/127\.0\.0\.1[:/]/.test(target)) throw { error: `测试环境不允许访问外网：${options.url}` };
 			const hasBody = !["GET", "HEAD"].includes(String(options.method ?? "GET").toUpperCase());
 			try {
-				const res = await fetch(target, { method: options.method ?? "GET", headers: options.headers, body: hasBody ? (options.body ?? options.bodyBytes) : undefined });
+				const res = await fetch(target, { method: options.method ?? "GET", headers: options.headers, body: hasBody ? (options.body ?? options.bodyBytes) : undefined, redirect: options.opts?.redirection === false ? "manual" : "follow" });
 				const bytes = new Uint8Array(await res.arrayBuffer());
 				return { statusCode: res.status, headers: Object.fromEntries(res.headers), body: new TextDecoder().decode(bytes), bodyBytes: bytes.buffer };
 			} catch (error) {

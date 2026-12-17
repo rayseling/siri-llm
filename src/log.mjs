@@ -36,13 +36,17 @@ const TILES = { good: ["#34C759", "checkmark.circle"], alert: ["#FF9F0A", "excla
 /**
  * 结束脚本。util 的 done 每次都会打印带 emoji 的「执行结束」两行，
  * 这里先把日志关掉再调用它，结束信息由各脚本自己的日志负责。
- * 本地响应统一写成 { response }（Surge 的形状）；Quantumult X 要把它拆开，放行要自己转发；Stash 磁贴要底色和图标。
+ * 本地响应统一写成 { response }（Surge 的形状）；Quantumult X 要把它拆开，{ abort } 转为 503 拒绝，放行要自己转发；Stash 磁贴要底色和图标。
  * @param {object} payload 交给 `$done` 的内容
  * @returns {Promise<void>|void} Quantumult X 放行时要等原服务器的响应
  */
 export function complete(payload) {
 	Console.logLevel = "OFF";
-	if ($app === "Quantumult X") return payload.response ? done(payload.response) : forward().then(done);
+	if ($app === "Quantumult X") {
+		if (payload.response) return done(payload.response);
+		if (payload.abort) return done({ status: "HTTP/1.1 503 Service Unavailable", headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }, body: "Blocked" });
+		return forward().then(done);
+	}
 	if ($app === "Stash" && payload.style) {
 		const { style, ...tile } = payload;
 		const [backgroundColor, icon] = TILES[style] ?? TILES.info;

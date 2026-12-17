@@ -385,6 +385,7 @@ function extractReply(json) {
  * @throws {UpstreamError} 状态码不是 2xx、内容不是 JSON、或上游返回了错误信息时
  */
 export function parseResponse(status, body, contentType) {
+	if (status >= 300 && status < 400) throw new UpstreamError(`上游返回重定向（HTTP ${status}），已阻止自动跳转以保护凭据，请填写最终地址。`, status);
 	if (status < 200 || status >= 300) throw new UpstreamError(`上游返回 ${status}：${errorMessage(body)}`, status);
 	const reply = parseReplyBody(body, status, contentType);
 	return { ...reply, text: stripThinking(reply.text) };
@@ -451,7 +452,7 @@ export async function callModel(cfg, messages, { maxTokens, timeout = cfg.timeou
 	const request = buildRequest(cfg, `${system}\n\n${describeNow(now)}`, messages, { ...(maxTokens !== undefined && { maxTokens }), tools, serverTools });
 	let response;
 	try {
-		response = await fetchWithRetry({ url: request.url, method: "POST", headers: request.headers, body: request.body, timeout, ...(cfg.policy && { policy: cfg.policy }) });
+		response = await fetchWithRetry({ url: request.url, method: "POST", headers: request.headers, body: request.body, timeout, redirection: false, ...(cfg.policy && { policy: cfg.policy }) });
 	} catch (error) {
 		throw new UpstreamError(`连不上模型服务：${failureText(error)}`);
 	}

@@ -385,8 +385,8 @@ test("所有接口的响应里都不会出现自定义服务商的密钥", async
 		await api("balance"),
 		await api("clear-stats"),
 		await api("reset"),
-		await api("save", { set: { [C("Key")]: `${secret}-new` } }),
-		await api("save", { set: { [C("Key")]: "含 空格" } }).catch(error => ({ error: error.message })),
+		await api("save", { set: { [C("Key")]: `${secret}-new` }, expectedOrigins: { [C("URL")]: up.url } }),
+		await api("save", { set: { [C("Key")]: "含 空格" }, expectedOrigins: { [C("URL")]: up.url } }).catch(error => ({ error: error.message })),
 	];
 	const text = JSON.stringify(responses);
 	assert.ok(text.length > 1000);

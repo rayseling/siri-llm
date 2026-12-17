@@ -9,6 +9,7 @@ import { pageHeaders, renderNoticePage, renderPanelPage } from "./web-page.mjs";
 /** 面板页面调用接口时，在这个请求头里带访问令牌（自定义请求头会让别的网页无法跨站发请求） */
 const TOKEN_HEADER = "x-siri-token";
 const EXPIRED = ["回到 iOS 设置，点千问的「反馈与申诉」。", "会重新打开设置面板。"];
+const REOPEN = ["为保护访问令牌，页面打开后不会在地址栏保留令牌。", "刷新页面后，请回到 iOS 设置，点千问的「反馈与申诉」重新打开。"];
 
 const reasonOf = error => error?.message ?? String(error);
 
@@ -30,6 +31,20 @@ export function route(url) {
 const respond = (status, headers, body) => ({ response: { status, headers, body } });
 const html = (status, nonce, body, script = false) => respond(status, pageHeaders(nonce, { script }), body);
 const json = (status, data) => respond(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" }, JSON.stringify(data));
+/** 不依赖 nonce 与任何脚本的纯文本错误响应（安全随机数不可用时兜底，避免异常处理二次抛错） */
+const plainError = (status, message) =>
+	respond(
+		status,
+		{
+			"Content-Type": "text/plain; charset=utf-8",
+			"Cache-Control": "no-store",
+			"Content-Security-Policy": "default-src 'none'; sandbox",
+			"X-Content-Type-Options": "nosniff",
+			"X-Frame-Options": "DENY",
+			"Referrer-Policy": "no-referrer",
+		},
+		message,
+	);
 /** 每个页面响应用一个新的随机数（内容安全策略要用） */
 const newNonce = () => randomToken(16);
 
@@ -49,7 +64,8 @@ function panel(token) {
 	const nonce = newNonce();
 	if (!checkToken(token)) {
 		log.warn("面板链接已过期或令牌不对");
-		return html(403, nonce, renderNoticePage({ heading: "链接已过期", lines: EXPIRED, nonce }));
+		const heading = token ? "链接已过期" : "请从设置重新打开";
+		return html(403, nonce, renderNoticePage({ heading, lines: token ? EXPIRED : REOPEN, nonce }));
 	}
 	return html(200, nonce, renderPanelPage({ token, nonce }), true);
 }
@@ -93,7 +109,12 @@ export async function run() {
 	} catch (error) {
 		log.error(reasonOf(error));
 		const message = `面板出错了：${reasonOf(error)}`;
-		const nonce = newNonce();
-		complete(target.kind === "api" ? json(500, { ok: false, error: message }) : html(500, nonce, renderNoticePage({ heading: "出错了", lines: [message], nonce })));
+		if (target.kind === "api") return complete(json(500, { ok: false, error: message }));
+		try {
+			const nonce = newNonce();
+			complete(html(500, nonce, renderNoticePage({ heading: "出错了", lines: [message], nonce })));
+		} catch {
+			complete(plainError(500, message));
+		}
 	}
 }

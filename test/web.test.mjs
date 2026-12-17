@@ -123,23 +123,31 @@ test("面板页：令牌正确才给页面；页面带安全响应头，随机�
 	assert.notEqual(again.headers["Content-Security-Policy"], page.headers["Content-Security-Policy"], "每次响应的随机数都不同");
 });
 
-test("面板页：没有令牌、令牌不对、令牌过期，都只给「链接已过期」提示页（403，没有脚本，不含任何设置）", async () => {
+test("面板页：没有令牌、令牌不对、令牌过期，都返回 403 提示页（没有脚本，不含任何设置）", async () => {
 	surge.reset();
 	await call(ENTRY_PATH);
 	const token = tokenOf();
 	const wrong = token[0] === "0" ? `1${token.slice(1)}` : `0${token.slice(1)}`;
-	const bodies = [];
-	for (const query of ["", "?t=", `?t=${wrong}`, "?t=zzzz", `?t=${token}0`, `?t=${token.slice(1)}`]) {
+	for (const query of ["", "?t="]) {
 		const response = await call(`${PANEL_PATH}${query}`);
 		assert.equal(response.status, 403, query);
-		bodies.push(response.body);
+		assert.match(response.body, /请从设置重新打开/);
+		assert.match(response.body, /刷新页面后/);
+		assert.match(response.body, /点千问的「反馈与申诉」/);
+		assert.ok(!response.body.includes("<script"));
+		assert.ok(!response.body.includes('id="app"'));
 	}
-	for (const body of bodies) {
-		assert.match(body, /链接已过期/);
-		assert.match(body, /点千问的「反馈与申诉」/);
-		assert.ok(!body.includes("<script"));
-		assert.ok(!body.includes('id="app"'));
+	for (const query of [`?t=${wrong}`, `?t=${token}0`, `?t=${token.slice(1)}`]) {
+		const response = await call(`${PANEL_PATH}${query}`);
+		assert.equal(response.status, 403, query);
+		assert.match(response.body, /链接已过期/);
+		assert.match(response.body, /点千问的「反馈与申诉」/);
+		assert.ok(!response.body.includes("<script"));
+		assert.ok(!response.body.includes('id="app"'));
 	}
+	const malformed = await call(`${PANEL_PATH}?t=zzzz`);
+	assert.equal(malformed.status, 403);
+	assert.match(malformed.body, /请从设置重新打开/);
 
 	surge.store.set(TOKEN_KEY, JSON.stringify({ token, t: Date.now() - TOKEN_TTL - 1000 }));
 	const expired = await call(`${PANEL_PATH}?t=${token}`);

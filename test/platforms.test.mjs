@@ -11,7 +11,7 @@ import { renderLoon, renderModule, renderQuanX, renderShadowrocket, renderStash 
  * 并且彼此对得上：拦截地址、主机名、超时、参数、脚本文件名。
  */
 const BASE = "https://raw.example.com/me/repo/main/dist";
-const ICON = "https://raw.githubusercontent.com/SirilLM/siri-llm/main/icons/siri-llm.png";
+const ICON = "https://raw.example.com/me/repo/main/icons/siri-llm.png";
 const options = { version: "1.2.3", date: "2026-11-05 03:12:00", scriptBase: BASE };
 const files = { Surge: renderModule(options), Loon: renderLoon(options), "Quantumult X": renderQuanX(options), Stash: renderStash(options), Shadowrocket: renderShadowrocket(options) };
 const HOSTS = [SIRI_HOST, OAUTH_HOST, IMAGE_HOST];
@@ -92,7 +92,7 @@ test("Loon [Argument]：每个参数一行、顺序和参数表一致；输入�
 	}
 	assert.deepEqual(
 		declared.filter(item => item.select).map(item => item.name),
-		["Provider", "RelayFormat", "WebSearch", "EnableChat", "EnableCompose", "EnableVision", "EnableAccount", "LogLevel"],
+		["Provider", "RelayFormat", "WebSearch", "EnableChat", "EnableCompose", "EnableVision", "EnableAccount", "SaveSessionImages", "LogLevel"],
 	);
 	assert.ok(!/(?:^|\n)\w+ = (?:switch|number)/.test(files.Loon), "开关用 1 / 0 的下拉，值保持文字，和 Surge 一致");
 });

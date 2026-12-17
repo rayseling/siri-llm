@@ -76,11 +76,14 @@ test("字数太多：从最早的开始丢到不超限；最近的一问一答�
 	assert.ok(!("sess_b" in stored()), "放不下的对话不留空壳");
 });
 
-test("照片跟着存：追问时原样取回，位置和内容不变，不改动传入的数组", () => {
+test("开启 saveImages 时照片跟着存：追问时原样取回，位置和内容不变，不改动传入的数组；默认不存照片", () => {
 	surge.reset();
 	const messages = [{ role: "user", parts: [{ type: "image", mime: "image/jpeg", data: "QUJDRA==" }] }, say("assistant", "一只猫"), say("user", "它几岁了"), say("assistant", "两岁左右")];
-	rememberConversation("sess_a", messages, 1);
-	assert.deepEqual(recallConversation("sess_a", 1), messages);
+	rememberConversation("sess_default", messages, 1);
+	assert.ok(!surge.store.get("SiriLLMSessions").includes("QUJDRA=="));
+	assert.deepEqual(recallConversation("sess_default", 1)[0].parts, [GONE]);
+	rememberConversation("sess_a", messages, { now: 1, saveImages: true });
+	assert.deepEqual(recallConversation("sess_a", { now: 1, saveImages: true }), messages);
 	assert.ok(surge.store.get("SiriLLMSessions").includes("QUJDRA=="));
 	assert.equal(messages[0].parts[0].type, "image");
 });
@@ -88,23 +91,23 @@ test("照片跟着存：追问时原样取回，位置和内容不变，不改�
 test("照片合计有上限：从最新的往回留，放不下的换成一句说明；各段对话合起来算，纯文字的对话不占额度", () => {
 	surge.reset();
 	const size = Math.floor(KEEP_PHOTO_CHARS / 3) + 1;
-	rememberConversation("sess_a", [withPhoto(size, "甲"), say("assistant", "答")], 1);
-	rememberConversation("sess_text", TALK, 2);
-	rememberConversation("sess_b", [withPhoto(size, "乙1"), say("assistant", "答"), withPhoto(size, "乙2"), say("assistant", "答")], 3);
-	assert.deepEqual(recallConversation("sess_a", 3)[0].parts, [GONE, { type: "text", text: "甲" }], "最早的一张放不下");
+	rememberConversation("sess_a", [withPhoto(size, "甲"), say("assistant", "答")], { now: 1, saveImages: true });
+	rememberConversation("sess_text", TALK, { now: 2, saveImages: true });
+	rememberConversation("sess_b", [withPhoto(size, "乙1"), say("assistant", "答"), withPhoto(size, "乙2"), say("assistant", "答")], { now: 3, saveImages: true });
+	assert.deepEqual(recallConversation("sess_a", { now: 3, saveImages: true })[0].parts, [GONE, { type: "text", text: "甲" }], "最早的一张放不下");
 	assert.deepEqual(
-		recallConversation("sess_b", 3).map(message => message.parts[0]),
+		recallConversation("sess_b", { now: 3, saveImages: true }).map(message => message.parts[0]),
 		[photo(size), { type: "text", text: "答" }, photo(size), { type: "text", text: "答" }],
 	);
-	assert.deepEqual(recallConversation("sess_text", 3), TALK);
+	assert.deepEqual(recallConversation("sess_text", { now: 3, saveImages: true }), TALK);
 	assert.ok(surge.store.get("SiriLLMSessions").length < 4_000_000, "整块存储不能逼近 Surge 的 4MB 上限");
 });
 
 test("同一段对话里的照片超过额度：留最新的，最早的换成一句说明", () => {
 	surge.reset();
 	const size = Math.floor(KEEP_PHOTO_CHARS / 3) + 1;
-	rememberConversation("sess_a", [withPhoto(size, "一"), say("assistant", "答"), withPhoto(size, "二"), say("assistant", "答"), withPhoto(size, "三"), say("assistant", "答")], 1);
-	const asked = recallConversation("sess_a", 1).filter(message => message.role === "user");
+	rememberConversation("sess_a", [withPhoto(size, "一"), say("assistant", "答"), withPhoto(size, "二"), say("assistant", "答"), withPhoto(size, "三"), say("assistant", "答")], { now: 1, saveImages: true });
+	const asked = recallConversation("sess_a", { now: 1, saveImages: true }).filter(message => message.role === "user");
 	assert.deepEqual(
 		asked.map(message => message.parts[0]),
 		[GONE, photo(size), photo(size)],
@@ -118,13 +121,13 @@ test("额度够用：相机照片（抓包里约 25 万字符）留得下好几�
 
 test("单张照片超过额度：换成一句说明，也不占额度；正好等于额度还放得下", () => {
 	surge.reset();
-	rememberConversation("sess_a", [withPhoto(1000), say("assistant", "甲")], 1);
-	rememberConversation("sess_b", [withPhoto(KEEP_PHOTO_CHARS + 1), say("assistant", "乙")], 2);
-	assert.deepEqual(recallConversation("sess_b", 2)[0].parts, [GONE]);
-	assert.deepEqual(recallConversation("sess_a", 2)[0].parts, [photo(1000)], "放不下的那张没有挤掉更早的小照片");
-	rememberConversation("sess_c", [withPhoto(KEEP_PHOTO_CHARS), say("assistant", "丙")], 3);
-	assert.deepEqual(recallConversation("sess_c", 3)[0].parts, [photo(KEEP_PHOTO_CHARS)]);
-	assert.deepEqual(recallConversation("sess_a", 3)[0].parts, [GONE], "额度被最新的一张用完");
+	rememberConversation("sess_a", [withPhoto(1000), say("assistant", "甲")], { now: 1, saveImages: true });
+	rememberConversation("sess_b", [withPhoto(KEEP_PHOTO_CHARS + 1), say("assistant", "乙")], { now: 2, saveImages: true });
+	assert.deepEqual(recallConversation("sess_b", { now: 2, saveImages: true })[0].parts, [GONE]);
+	assert.deepEqual(recallConversation("sess_a", { now: 2, saveImages: true })[0].parts, [photo(1000)], "放不下的那张没有挤掉更早的小照片");
+	rememberConversation("sess_c", [withPhoto(KEEP_PHOTO_CHARS), say("assistant", "丙")], { now: 3, saveImages: true });
+	assert.deepEqual(recallConversation("sess_c", { now: 3, saveImages: true })[0].parts, [photo(KEEP_PHOTO_CHARS)]);
+	assert.deepEqual(recallConversation("sess_a", { now: 3, saveImages: true })[0].parts, [GONE], "额度被最新的一张用完");
 });
 
 test("带着照片存不进去（比如太大）：去掉照片再存一次，文字前文还在", () => {
@@ -136,13 +139,13 @@ test("带着照片存不进去（比如太大）：去掉照片再存一次，�
 			sizes.push(value.length);
 			return value.length < 10_000 && write(value, key);
 		};
-		assert.equal(rememberConversation("sess_a", [withPhoto(50_000, "这是什么"), say("assistant", "一只猫")], 1), true);
+		assert.equal(rememberConversation("sess_a", [withPhoto(50_000, "这是什么"), say("assistant", "一只猫")], { now: 1, saveImages: true }), true);
 	} finally {
 		globalThis.$persistentStore.write = write;
 	}
 	assert.equal(sizes.length, 2, "先带着照片存，失败了再存一次文字");
 	assert.ok(sizes[0] > 50_000 && sizes[1] < 10_000);
-	assert.deepEqual(recallConversation("sess_a", 1), [{ role: "user", parts: [GONE, { type: "text", text: "这是什么" }] }, say("assistant", "一只猫")]);
+	assert.deepEqual(recallConversation("sess_a", { now: 1, saveImages: true }), [{ role: "user", parts: [GONE, { type: "text", text: "这是什么" }] }, say("assistant", "一只猫")]);
 });
 
 test("存储里有坏掉的旧会话（消息不是数组）：不拦着新的存进去，顺手清掉", () => {

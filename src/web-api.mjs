@@ -3,19 +3,21 @@ import { ARGUMENTS } from "./arguments.mjs";
 import { cachedBalance, getBalance, supportsBalance } from "./balance.mjs";
 import { bytesToBase64 } from "./bytes.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "./compose.mjs";
-import { TIMEOUT, defaultSystemPrompt, maskKey, resolveConfig, resolveImageConfig } from "./config.mjs";
+import { SESSION_TTL, TIMEOUT, defaultSystemPrompt, maskKey, normalizeRelayURL, resolveConfig, resolveImageConfig, resolveSessionTTL, sessionScopeOf } from "./config.mjs";
 import { USER_AGENT } from "./constants.mjs";
-import { CUSTOM_FIELDS, FORMATS, MAX_CUSTOM, TEMPLATES, customName, parseIds, parseProviderId } from "./custom.mjs";
-import { describeFeatures } from "./features.mjs";
+import { CUSTOM_FIELDS, FORMATS, MAX_CUSTOM, TEMPLATES, customName, hasSensitiveHeader, maskHeadersText, parseCustomName, parseIds, parseProviderId, restoreHeadersText, stripSensitiveHeadersText } from "./custom.mjs";
+import { describeFeatures, isEnabled } from "./features.mjs";
 import { generateImage, inspectImage } from "./image.mjs";
 import { failureText } from "./llm.mjs";
 import { isChatModel, listModels } from "./models.mjs";
 import { describeEntry, describeTest } from "./panel.mjs";
 import { DEFAULT_PROVIDER, PROVIDERS, resolveProviderName } from "./providers.mjs";
-import { clearSettings, loadArgs, readSettings, saveSettings } from "./settings.mjs";
+import { bumpSessionVersion, clearSessions, countSessions, stripStoredSessionImages } from "./session.mjs";
+import { clearSettings, loadArgs, loadSettingsSnapshot, readSettings, saveSettings } from "./settings.mjs";
 import { isSettingName, normalizeValues } from "./settings-rules.mjs";
 import { readState, recordTest, resetStats } from "./state.mjs";
 import { testModel } from "./test-model.mjs";
+import { originOf } from "./urls.mjs";
 import { DEFAULT_VISION_PROMPT } from "./vision.mjs";
 
 /**
@@ -100,10 +102,11 @@ export function buildView() {
 	values.ImageProvider = resolveProviderName(args.ImageProvider ?? "") ?? values.ImageProvider;
 	const format = String(values.RelayFormat ?? "").toLowerCase();
 	values.RelayFormat = format === "claude" ? "anthropic" : format || "openai";
-	// 开关统一成 1 / 0（接管项没填、填空都是打开；联网搜索只有填 1 才是打开）
+	// 开关统一成 1 / 0（接管项没填、填空都是打开；联网搜索和追问保存照片只有填 1 才是打开）
 	for (const item of features) values[item.arg] = item.enabled ? "1" : "0";
 	values.WebSearch = args.WebSearch === "1" ? "1" : "0";
-	// 自定义服务商：编号清单和每一份的设置；密钥和上面一样，只给「有没有填」和遮住的样子
+	values.SaveSessionImages = args.SaveSessionImages === "1" ? "1" : "0";
+	// 自定义服务商：编号清单和每一份的设置；密钥只给遮蔽提示，额外请求头中的敏感头也脱敏返回
 	const customIds = parseIds(args.CustomIds);
 	values.CustomIds = customIds.join(",");
 	for (const id of customIds) {
@@ -112,7 +115,8 @@ export function buildView() {
 			if (field === "Key") {
 				const key = (args[name] ?? "").replace(/^Bearer\s+/i, "");
 				secrets[name] = key ? { hint: key.length > 12 ? maskKey(key) : "" } : null;
-			} else values[name] = args[name] ?? "";
+			} else if (field === "Headers") values[name] = maskHeadersText(args[name] ?? "");
+			else values[name] = args[name] ?? "";
 		}
 	}
 
@@ -128,16 +132,26 @@ export function buildView() {
 		total,
 		rate: total ? Math.round(((state.ok ?? 0) / total) * 100) : null,
 		average: finished.length ? `${(finished.reduce((sum, entry) => sum + entry.ms, 0) / finished.length / 1000).toFixed(1)} 秒` : "",
+		sessions: countSessions({ ttlMs: resolveSessionTTL(args) * 1000 }),
 	};
+	const origins = {};
+	const relayOrig = relayOrigin(args.RelayURL);
+	if (relayOrig) origins.RelayURL = relayOrig;
+	for (const id of customIds) {
+		const urlKey = customName(id, "URL");
+		const orig = originOf(args[urlKey] ?? "");
+		if (orig) origins[urlKey] = orig;
+	}
 	return {
 		ok: true,
 		version: VERSION,
 		values,
 		secrets,
+		origins,
 		saved: Object.keys(readSettings()),
 		providers: describeProviders(),
 		builtin: { plain: defaultSystemPrompt(false), draw: defaultSystemPrompt(true), compose: DEFAULT_COMPOSE_PROMPT, vision: DEFAULT_VISION_PROMPT },
-		limits: { timeout: TIMEOUT, custom: MAX_CUSTOM },
+		limits: { timeout: TIMEOUT, sessionTTL: SESSION_TTL, custom: MAX_CUSTOM },
 		defaults: { userAgent: USER_AGENT },
 		formats: FORMATS,
 		customFields: CUSTOM_FIELDS,
@@ -156,16 +170,131 @@ export function buildView() {
 	};
 }
 
+const relayOrigin = url => originOf(normalizeRelayURL(String(url ?? "")));
+/** 两个地址是否绑定在同一个合法 origin（均为空视为未变更；非空但无法解析出 origin 如含 userinfo 时一律视为跨源） */
+const sameBoundOrigin = (prevUrl, nextUrl, prevOrigin, nextOrigin) => {
+	const a = String(prevUrl ?? "").trim();
+	const b = String(nextUrl ?? "").trim();
+	return (!a && !b) || (prevOrigin !== "" && prevOrigin === nextOrigin);
+};
+
+/** 在 normalizeValues 前，将前端提交的敏感请求头占位符还原为旧值（仅当对应自定义服务商 origin 未变化时允许） */
+function prepareHeadersInput(input, prevArgs, nextUrlOf) {
+	if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+	const prepared = { ...input };
+	for (const [name, raw] of Object.entries(input)) {
+		if (typeof raw !== "string") continue;
+		const parsed = parseCustomName(name);
+		if (!parsed || parsed.field !== "Headers") continue;
+		const urlKey = customName(parsed.id, "URL");
+		const prevOrigin = originOf(prevArgs[urlKey] ?? "");
+		const nextOrigin = originOf(nextUrlOf(urlKey));
+		const allowRestore = prevOrigin !== "" && prevOrigin === nextOrigin;
+		const restored = restoreHeadersText(raw, prevArgs[name] ?? "", allowRestore);
+		if (!restored.ok) throw new ApiError(restored.error);
+		prepared[name] = restored.value;
+	}
+	return prepared;
+}
+
+/** 收集本次涉及的全部自定义服务商编号 */
+function collectCustomIds(...sources) {
+	const ids = new Set();
+	for (const src of sources) {
+		if (!src || typeof src !== "object") continue;
+		for (const id of parseIds(src.CustomIds)) ids.add(id);
+		for (const name of Object.keys(src)) {
+			const parsed = parseCustomName(name);
+			if (parsed) ids.add(parsed.id);
+		}
+	}
+	return [...ids];
+}
+
+/** 收集本次提交新动态地址凭据所对应的 URL 键：未同时提交对应 URL 的归入 required（强制 expectedOrigins），同时提交的归入 explicit */
+function credentialUrlKeys(input, removeSet = new Set()) {
+	const required = new Set();
+	const explicit = new Set();
+	if (!input || typeof input !== "object" || Array.isArray(input)) return { required, explicit };
+	const hasNonEmpty = key => Object.hasOwn(input, key) && !removeSet.has(key) && (typeof input[key] === "string" || typeof input[key] === "number") && String(input[key]).trim() !== "";
+	const mark = urlKey => (Object.hasOwn(input, urlKey) && !removeSet.has(urlKey) ? explicit : required).add(urlKey);
+	if (hasNonEmpty("RelayKey")) mark("RelayURL");
+	for (const name of Object.keys(input)) {
+		const parsed = parseCustomName(name);
+		if (!parsed || !hasNonEmpty(name)) continue;
+		if (parsed.field === "Key" || (parsed.field === "Headers" && hasSensitiveHeader(String(input[name])))) mark(customName(parsed.id, "URL"));
+	}
+	return { required, explicit };
+}
+
+/** 校验前端提交凭据时所见的目标 origin 是否与当前生效地址一致；提交动态地址新凭据且未同时提交 URL 时强制要求提供，缺失或不一致均返回 409 */
+function assertExpectedOrigins(expectedOrigins, readUrl, required = new Set()) {
+	if (expectedOrigins !== undefined && (!expectedOrigins || typeof expectedOrigins !== "object" || Array.isArray(expectedOrigins))) {
+		throw new ApiError("提交的内容格式不对。");
+	}
+	const entries = expectedOrigins === undefined ? [] : Object.entries(expectedOrigins);
+	for (const [urlKey, expected] of entries) {
+		if (typeof expected !== "string" || (urlKey !== "RelayURL" && parseCustomName(urlKey)?.field !== "URL")) {
+			throw new ApiError("提交的内容格式不对。");
+		}
+	}
+	for (const urlKey of required) {
+		if (!expectedOrigins || !Object.hasOwn(expectedOrigins, urlKey)) {
+			throw new ApiError("缺少目标地址校验，请回到设置重新打开面板。", 409);
+		}
+	}
+	for (const [urlKey, expected] of entries) {
+		const isRelay = urlKey === "RelayURL";
+		const raw = readUrl(urlKey);
+		if (raw !== undefined && raw !== null && typeof raw !== "string" && typeof raw !== "number") throw new ApiError("填的内容不是文字。");
+		const text = String(raw ?? "").trim();
+		const actual = isRelay ? relayOrigin(text) : originOf(text);
+		if (expected !== actual || (text && !actual)) throw new ApiError("服务商地址已变化，请回到设置重新打开面板。", 409);
+	}
+}
+
+/** 同时显式提交了新凭据与非空 URL 时，校验 URL 能解析出合法 origin（拒绝含 userinfo、反斜杠或非法端口的地址） */
+function assertExplicitCredentialUrls(explicit, clean) {
+	for (const urlKey of explicit) {
+		const text = String(clean[urlKey] ?? "").trim();
+		if (!text) continue;
+		const actual = urlKey === "RelayURL" ? relayOrigin(text) : originOf(text);
+		if (!actual) throw new ApiError("服务商地址格式无效或包含账号信息。");
+	}
+}
+
 /**
  * 把面板里还没保存的修改盖在当前设置上，得到「现在保存会是什么样」的参数。
+ * 地址跨 origin 变化时禁止继承旧密钥与旧敏感请求头。
  * @param {unknown} values 草稿：名称 → 用户填的文字
+ * @param {Record<string, string>|undefined} expectedOrigins 前端提交凭据时看到的目标 URL origin 映射（未同时传 URL 时必填）
  * @returns {Record<string, string>} 参数
- * @throws {ApiError} 草稿里有不合规矩的值时
+ * @throws {ApiError} 草稿里有不合规矩的值或目标 origin 缺失/已变更时
  */
-function draftArgs(values) {
-	const { values: clean, errors } = normalizeValues(values ?? {});
+function draftArgs(values, expectedOrigins) {
+	const prevArgs = loadArgs();
+	const raw = values ?? {};
+	const hasRaw = Boolean(raw) && typeof raw === "object" && !Array.isArray(raw);
+	const nextUrlOf = urlKey => (hasRaw && Object.hasOwn(raw, urlKey) ? raw[urlKey] : (prevArgs[urlKey] ?? ""));
+	const { required, explicit } = credentialUrlKeys(raw);
+	assertExpectedOrigins(expectedOrigins, nextUrlOf, required);
+	const prepared = prepareHeadersInput(raw, prevArgs, nextUrlOf);
+	const { values: clean, errors } = normalizeValues(prepared);
 	if (errors.length > 0) throw new ApiError(errors.map(item => item.error).join("\n"));
-	return { ...loadArgs(), ...clean };
+	assertExplicitCredentialUrls(explicit, clean);
+	const next = { ...prevArgs, ...clean };
+	if (!sameBoundOrigin(prevArgs.RelayURL, next.RelayURL, relayOrigin(prevArgs.RelayURL), relayOrigin(next.RelayURL)) && !Object.hasOwn(clean, "RelayKey")) {
+		next.RelayKey = "";
+	}
+	for (const id of collectCustomIds(prevArgs, clean)) {
+		const urlKey = customName(id, "URL");
+		if (sameBoundOrigin(prevArgs[urlKey], next[urlKey], originOf(prevArgs[urlKey] ?? ""), originOf(next[urlKey] ?? ""))) continue;
+		const keyKey = customName(id, "Key");
+		const headersKey = customName(id, "Headers");
+		if (!Object.hasOwn(clean, keyKey)) next[keyKey] = "";
+		if (!Object.hasOwn(clean, headersKey)) next[headersKey] = stripSensitiveHeadersText(next[headersKey] ?? "");
+	}
+	return next;
 }
 
 /**
@@ -189,25 +318,121 @@ function withPlaceholderModels(args) {
 
 /**
  * 保存设置。
- * @param {{set?:Record<string,string>,remove?:string[]}} body set 是改过的项；remove 是要删掉的项（删掉后这一项重新用模块参数）
- * @returns {object} 保存后的面板信息
- * @throws {ApiError} 有不合规矩的值时（一项都不保存）
+ * @param {{set?:Record<string,string>,remove?:string[],expectedOrigins?:Record<string,string>}} body set 是改过的项；remove 是要删掉的项；expectedOrigins 是前端提交凭据时看到的目标 origin
+ * @returns {object} 保存后的面板信息（若旧会话或旧照片清理失败，附带 warning）
+ * @throws {ApiError} 有不合规矩的值或目标 origin 已变更时（一项都不保存）
  */
-function save({ set = {}, remove = [] }) {
-	const { values, errors } = normalizeValues(set);
-	if (errors.length > 0) throw new ApiError(errors.map(item => item.error).join("\n"));
+function save({ set = {}, remove = [], expectedOrigins }) {
+	if (!set || typeof set !== "object" || Array.isArray(set)) throw new ApiError("提交的内容格式不对。");
 	if (!Array.isArray(remove) || remove.some(name => !isSettingName(name))) throw new ApiError("要恢复的设置项不对。");
-	saveSettings({ set: values, remove });
-	return buildView();
+	const removeSet = new Set(remove);
+	const { moduleArgs, saved: savedArgs, effective: prevArgs } = loadSettingsSnapshot();
+	const nextUrlOf = urlKey => (removeSet.has(urlKey) ? (moduleArgs[urlKey] ?? "") : Object.hasOwn(set, urlKey) ? set[urlKey] : (prevArgs[urlKey] ?? ""));
+	const { required, explicit } = credentialUrlKeys(set, removeSet);
+	assertExpectedOrigins(expectedOrigins, nextUrlOf, required);
+	const prepared = prepareHeadersInput(set, prevArgs, nextUrlOf);
+	const { values, errors } = normalizeValues(prepared);
+	if (errors.length > 0) throw new ApiError(errors.map(item => item.error).join("\n"));
+	assertExplicitCredentialUrls(explicit, values);
+
+	const finalSaved = { ...savedArgs, ...values };
+	for (const name of removeSet) delete finalSaved[name];
+	const nextArgs = { ...moduleArgs, ...finalSaved };
+
+	// Relay 凭据与 origin 绑定：跨 origin 或 remove 导致模块参数旧 Key 错配复活时，显式写入空串覆盖
+	const prevRelayOrigin = relayOrigin(prevArgs.RelayURL);
+	const nextRelayOrigin = relayOrigin(nextArgs.RelayURL);
+	const modRelayOrigin = relayOrigin(moduleArgs.RelayURL);
+	const modRelayKey = moduleArgs.RelayKey ?? "";
+	const relayKeyProvided = Object.hasOwn(values, "RelayKey") && !removeSet.has("RelayKey");
+	const bothRelayRemoved = removeSet.has("RelayURL") && removeSet.has("RelayKey");
+	const relaySame = sameBoundOrigin(prevArgs.RelayURL, nextArgs.RelayURL, prevRelayOrigin, nextRelayOrigin);
+	if (!relaySame) {
+		const safeRestore = bothRelayRemoved && modRelayOrigin !== "" && nextRelayOrigin === modRelayOrigin;
+		if (!relayKeyProvided && !safeRestore && (prevArgs.RelayKey || savedArgs.RelayKey || modRelayKey)) {
+			removeSet.delete("RelayKey");
+			values.RelayKey = "";
+		}
+	} else if (removeSet.has("RelayKey")) {
+		if (modRelayKey && (modRelayOrigin === "" || modRelayOrigin !== nextRelayOrigin)) {
+			removeSet.delete("RelayKey");
+			values.RelayKey = "";
+		}
+	} else if (!relayKeyProvided && !prevArgs.RelayKey && savedArgs.RelayKey) {
+		// 面板中存在已被屏蔽的旧 Key（如旧版无绑定记录）：同源改路径或改其他项时一并清空，避免后续意外复活
+		values.RelayKey = "";
+	}
+
+	// 自定义服务商凭据与 origin 绑定：跨 origin 变化时清空旧 Key 并剥离敏感请求头
+	for (const id of collectCustomIds(prevArgs, values)) {
+		const urlKey = customName(id, "URL");
+		const keyKey = customName(id, "Key");
+		const headersKey = customName(id, "Headers");
+		const prevOrigin = originOf(prevArgs[urlKey] ?? "");
+		const nextOrigin = originOf(nextArgs[urlKey] ?? "");
+		const modOrigin = originOf(moduleArgs[urlKey] ?? "");
+		const keyProvided = Object.hasOwn(values, keyKey) && !removeSet.has(keyKey);
+		const headersProvided = Object.hasOwn(values, headersKey) && !removeSet.has(headersKey);
+		if (!sameBoundOrigin(prevArgs[urlKey], nextArgs[urlKey], prevOrigin, nextOrigin)) {
+			if (!keyProvided && (prevArgs[keyKey] || savedArgs[keyKey] || moduleArgs[keyKey])) {
+				removeSet.delete(keyKey);
+				values[keyKey] = "";
+			}
+			if (!headersProvided && (hasSensitiveHeader(prevArgs[headersKey] ?? "") || hasSensitiveHeader(savedArgs[headersKey] ?? "") || hasSensitiveHeader(moduleArgs[headersKey] ?? ""))) {
+				removeSet.delete(headersKey);
+				values[headersKey] = stripSensitiveHeadersText(prevArgs[headersKey] ?? "");
+			}
+		} else {
+			if (removeSet.has(keyKey)) {
+				if (moduleArgs[keyKey] && (modOrigin === "" || modOrigin !== nextOrigin)) {
+					removeSet.delete(keyKey);
+					values[keyKey] = "";
+				}
+			} else if (!keyProvided && !prevArgs[keyKey] && savedArgs[keyKey]) {
+				values[keyKey] = "";
+			}
+			if (removeSet.has(headersKey)) {
+				if (hasSensitiveHeader(moduleArgs[headersKey] ?? "") && (modOrigin === "" || modOrigin !== nextOrigin)) {
+					removeSet.delete(headersKey);
+					values[headersKey] = stripSensitiveHeadersText(moduleArgs[headersKey] ?? "");
+				}
+			} else if (!headersProvided && !hasSensitiveHeader(prevArgs[headersKey] ?? "") && hasSensitiveHeader(savedArgs[headersKey] ?? "")) {
+				values[headersKey] = stripSensitiveHeadersText(savedArgs[headersKey] ?? "");
+			}
+		}
+	}
+
+	saveSettings({
+		set: values,
+		remove: [...removeSet],
+		beforeWrite: effective => assertExpectedOrigins(expectedOrigins, urlKey => effective[urlKey] ?? "", required),
+	});
+	const warning = syncSessionPrivacy(prevArgs, loadArgs());
+	return { ...buildView(), ...(warning && { warning: `已保存，但${warning}` }) };
+}
+
+/** 切换服务商、收紧 TTL、关闭图片保存或关闭接管时，同步清理会话并递增版本号以阻止在途请求写回；失败时返回提示文案 */
+function syncSessionPrivacy(prevArgs, afterArgs) {
+	const prevTTL = resolveSessionTTL(prevArgs);
+	const afterTTL = resolveSessionTTL(afterArgs);
+	if (sessionScopeOf(afterArgs) !== sessionScopeOf(prevArgs) || (afterTTL === 0 && prevTTL !== 0)) {
+		return clearSessions() ? "" : "清理旧对话失败，请手动清除。";
+	}
+	const featureDisabled = ["chat", "compose", "vision"].some(id => isEnabled(prevArgs, id) && !isEnabled(afterArgs, id));
+	if (prevArgs.SaveSessionImages === "1" && afterArgs.SaveSessionImages !== "1") {
+		return stripStoredSessionImages() ? "" : "清理旧照片失败，请手动清除对话历史。";
+	}
+	if ((afterTTL < prevTTL || featureDisabled) && !bumpSessionVersion()) return "更新会话版本失败，请手动清除对话历史。";
+	return "";
 }
 
 /**
  * 用草稿里的设置问模型一句话，并记下结果（Surge 里的面板也会显示）。
- * @param {{values?:object,prompt?:string}} body values 是草稿；prompt 是要问的话，不填就问 pong
+ * @param {{values?:object,prompt?:string,expectedOrigins?:Record<string,string>}} body values 是草稿；prompt 是要问的话，不填就问 pong；expectedOrigins 是前端提交凭据时看到的目标 origin
  * @returns {Promise<object>} { ok, label, model, ms, reply | error }
  */
-async function test({ values, prompt }) {
-	const cfg = resolveConfig(draftArgs(values));
+async function test({ values, prompt, expectedOrigins }) {
+	const cfg = resolveConfig(draftArgs(values, expectedOrigins));
 	if (!cfg.ok) return { ok: false, error: plain(cfg.error) };
 	const text = typeof prompt === "string" ? prompt.trim().slice(0, 2000) : "";
 	const { reply, sources, ...result } = await testModel(cfg, { ...(text && { text }), timeout: Math.min(cfg.timeout, WAIT.test) });
@@ -220,8 +445,8 @@ async function test({ values, prompt }) {
  * @param {{values?:object,target?:"chat"|"image"}} body values 是草稿；target 是给对话还是给绘图选
  * @returns {Promise<object>} { ok, models, hidden } 或 { ok: false, error }。选对话模型时，名字看起来不是对话的（嵌入、语音、画图……）放在 hidden 里，其余在 models 里；选绘图模型时全在 models 里
  */
-async function models({ values, target }) {
-	const args = withPlaceholderModels(draftArgs(values));
+async function models({ values, target, expectedOrigins }) {
+	const args = withPlaceholderModels(draftArgs(values, expectedOrigins));
 	let source;
 	if (target === "image") {
 		const image = resolveImageConfig(args);
@@ -246,8 +471,8 @@ async function models({ values, target }) {
  * @param {{values?:object,prompt?:string}} body values 是草稿；prompt 是画图的描述，不填就画一只小企鹅
  * @returns {Promise<object>} { ok, label, model, ms, mime, width, height, size, b64 | error }
  */
-async function draw({ values, prompt }) {
-	const args = draftArgs(values);
+async function draw({ values, prompt, expectedOrigins }) {
+	const args = draftArgs(values, expectedOrigins);
 	const image = resolveImageConfig(args);
 	if (!image) return { ok: false, error: "还没有选绘图的服务商。" };
 	if (!image.ok) return { ok: false, error: plain(image.error) };
@@ -282,14 +507,29 @@ const ACTIONS = {
 	models,
 	draw,
 	balance,
-	/** 清掉面板里保存的设置，改回用模块参数（自定义服务商没有模块参数可退，保留） */
+	/** 清掉面板里保存的设置，改回用模块参数（自定义服务商没有模块参数可退，保留）；存储清理失败返回 500 */
 	reset: () => {
-		clearSettings({ keepCustom: true });
-		return buildView();
+		const prevArgs = loadArgs();
+		try {
+			clearSettings({ keepCustom: true });
+		} catch (error) {
+			throw new ApiError(error?.message ?? "恢复默认设置失败。", 500);
+		}
+		const warning = syncSessionPrivacy(prevArgs, loadArgs());
+		return { ...buildView(), ...(warning && { warning: `已恢复，但${warning}` }) };
 	},
 	/** 清除累计次数、最近一次请求和测试结果 */
 	"clear-stats": () => {
 		resetStats();
+		return buildView();
+	},
+	/** 主动清除本地保存的全部对话上下文；失败时返回 500 而不假报成功 */
+	"clear-sessions": () => {
+		try {
+			clearSessions({ strict: true });
+		} catch (error) {
+			throw new ApiError(error?.message ?? "清除对话历史失败。", 500);
+		}
 		return buildView();
 	},
 };

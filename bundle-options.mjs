@@ -1,6 +1,23 @@
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
+const ROOT = fileURLToPath(new URL(".", import.meta.url));
+const ARGUMENTS_PATH = resolve(ROOT, "src/arguments.mjs");
 const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+
+/** 运行时脚本仅使用 ARGUMENTS 的 name 和 value；desc / options 仅用于构建期生成各平台配置 */
+const stripArgumentDocs = {
+	name: "strip-argument-docs",
+	setup(build) {
+		build.onLoad({ filter: /[/\\]src[/\\]arguments\.mjs$/ }, async args => {
+			if (resolve(args.path) !== ARGUMENTS_PATH) return null;
+			const { ARGUMENTS } = await import(new URL("./src/arguments.mjs", import.meta.url));
+			const minimal = ARGUMENTS.map(({ name, value }) => ({ name, value }));
+			return { contents: `export const ARGUMENTS = ${JSON.stringify(minimal)};\n`, loader: "js" };
+		});
+	},
+};
 
 /**
  * esbuild 打包选项。build.mjs 和测试共用，保证测试跑的就是最终发布的那份代码。
@@ -27,4 +44,5 @@ export const bundleOptions = {
 	tsconfigRaw: { compilerOptions: { alwaysStrict: true } },
 	// 设置面板的「关于」里显示版本号（src/web-api.mjs 里读它）
 	define: { __SIRI_LLM_VERSION__: JSON.stringify(version) },
+	plugins: [stripArgumentDocs],
 };

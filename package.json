@@ -6,6 +6,7 @@
 	"type": "module",
 	"scripts": {
 		"build": "node build.mjs",
+		"build:custom": "SCRIPT_BASE=https://raw.githubusercontent.com/rayseling/siri-llm/custom/dist node build.mjs",
 		"dev": "node dev/panel-server.mjs",
 		"test": "node --test \"test/*.test.mjs\""
 	},

@@ -492,7 +492,7 @@ test("选择模型：弹出列表（按字母排序），可以搜索，点一�
 	assert.match(panel.sheet().textContent, /正在向服务商获取模型列表/);
 	await panel.settle();
 
-	assert.deepEqual(panel.calls[before], { action: "models", url: "api/models", body: { values: { RelayKey: "key-for-listing" }, target: "chat" }, headers: panel.calls[before].headers, method: "POST", credentials: "omit" });
+	assert.deepEqual(panel.calls[before], { action: "models", url: "api/models", body: { values: { RelayKey: "key-for-listing" }, target: "chat", expectedOrigins: { RelayURL: up.url } }, headers: panel.calls[before].headers, method: "POST", credentials: "omit" });
 	assert.deepEqual(panel.sheetItems(), ["<img src=x onerror=alert(1)>", "model-a", "model-b"]);
 	assert.equal(panel.count("IMG"), 0, "模型名里的网页代码没有被执行");
 

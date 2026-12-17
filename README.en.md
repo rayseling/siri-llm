@@ -15,7 +15,8 @@
 
 <p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
-> Author: baby. Currently maintained by [SirilLM/siri-llm](<https://github.com/SirilLM/siri-llm>).
+> Original author: baby. Upstream repository: [SirilLM/siri-llm](<https://github.com/SirilLM/siri-llm>).
+> This branch (`custom` in `rayseling/siri-llm`) is a personal security/privacy-hardened fork; `main` tracks upstream untouched.
 
 Works with Surge, Loon, Quantumult X, Stash, and Shadowrocket: replace Siri's general Q&A and image generation with your own LLM—no server needed.
 
@@ -35,25 +36,25 @@ Enable MITM and trust the certificate first, then install for your tool.
 
 ### Surge/Egern Module
 
-https://raw.githubusercontent.com/SirilLM/siri-llm/main/Siri.LLM.sgmodule
+https://raw.githubusercontent.com/rayseling/siri-llm/custom/Siri.LLM.sgmodule
 
 ### Loon Plugin
 
-https://raw.githubusercontent.com/SirilLM/siri-llm/main/Siri.LLM.lpx
+https://raw.githubusercontent.com/rayseling/siri-llm/custom/Siri.LLM.lpx
 
 ### Quantumult X Remote Rewrite
 
-https://raw.githubusercontent.com/SirilLM/siri-llm/main/Siri.LLM.quanx.conf
+https://raw.githubusercontent.com/rayseling/siri-llm/custom/Siri.LLM.quanx.conf
 
 ### Stash Override
 
-https://raw.githubusercontent.com/SirilLM/siri-llm/main/Siri.LLM.stoverride
+https://raw.githubusercontent.com/rayseling/siri-llm/custom/Siri.LLM.stoverride
 
 Override arguments require Stash 5.0 or later.
 
 ### Shadowrocket Module
 
-https://raw.githubusercontent.com/SirilLM/siri-llm/main/Siri.LLM.shadowrocket.sgmodule
+https://raw.githubusercontent.com/rayseling/siri-llm/custom/Siri.LLM.shadowrocket.sgmodule
 
 Scripts use the WebView engine, requiring Shadowrocket 2.2.78 or later.
 
@@ -64,6 +65,20 @@ See [Usage](docs/USAGE.en.md) for parameters, image generation, custom providers
 > Verified on real devices: text answers and Visual Intelligence on Surge and Loon; follow-up chat and Gemini image generation syntax were tested by [@Rabbit-Spec](https://github.com/Rabbit-Spec) on iOS and Mac; Quantumult X remote rewrite import was tested by [@macdaox](https://github.com/macdaox) on a real device.
 > Shadowrocket has no official module documentation; the implementation is based on official changelogs and the configuration [@lijedi](https://github.com/lijedi) got working on a real device. [@find-deer-by-dust](https://github.com/find-deer-by-dust) tested it on 2.2.93 and iOS 27.3: Siri conversation, Writing Tools, Visual Intelligence, the settings-page account name, image generation, and custom prompts were all taken over, and DeepSeek balance and web search work.
 > The rest—runtime after Quantumult X import, and Stash—was not tested on a real device; it was written based on packet captures, official docs, and automated tests. The settings panel has a new UI and has not yet been checked on a real device.
+
+## `custom` Branch Notes & Limitations
+
+Changes on top of upstream (rebuild with `npm run build:custom` after merging upstream):
+
+- **Origin-bound credentials**: `RelayKey` and custom provider `Key` / sensitive headers are stored together with their bound origins in a single v2 JSON object (`{ version: 2, settings, origins }`) under `SiriLLMSettings` in one write (preventing cross-key mismatch on readback failures, while staying backward-compatible with legacy v1 flat objects and `SiriLLMCredOrigins`, migrating/cleaning them up on the next write or reset). They are re-validated in `loadArgs()` when merging module arguments with panel settings, preventing cross-origin leaks when editing module arguments directly or syncing via iCloud. When submitting new dynamic-URL credentials without also submitting the corresponding URL, `expectedOrigins` is strictly required; missing or mismatched values (e.g., a stale pre-upgrade panel tab or iCloud sync change) are rejected with HTTP 409. Explicit URL + credential submissions must also parse to a valid origin. Legacy unbound credentials that were already blocked must be re-entered before use. Sensitive headers are redacted in the panel UI.
+- **No auto-redirect & image URL checks**: All outbound requests (including Quantumult X via `opts.redirection`) disable automatic redirects. Remote image downloads only allow default-port HTTPS and reject local, private, link-local, Tailnet, and non-standard numeric hosts (DNS rebinding cannot be blocked because scripts cannot inspect resolved IPs). Local served images use `Cache-Control: private`.
+- **Fail-closed**: Unrecognized request formats or script exceptions are blocked locally instead of falling back to Qwen (returning a local error message or aborting the connection). This only covers requests intercepted by the script (not disabled MITM, untrusted certs, or unmatched paths). Explicitly disabled features still pass through.
+- **Panel token & CSPRNG**: The page strips `?t=` from the address bar via `history.replaceState` on load, so refreshing requires reopening from Settings → Qwen → Feedback & Complaints. The `Math.random()` fallback is removed, returning a plain-text 500 error if `crypto.getRandomValues()` is unavailable (verify support on your real device/client, especially non-WebView engines).
+- **Session privacy**: Defaults to `SessionTTL=600` (10 minutes) and `SaveSessionImages=0` (no photo persistence), adds a panel button to clear history (failing loudly on storage errors), and uses a session version to prevent in-flight requests from writing back after clearing or changing privacy settings. Setting `SessionTTL=0` in either the panel or module arguments disables saving and clears existing local history on the next request (immediately after reading config, even if takeover is disabled or the request is malformed) or panel read/save. If clearing history, stripping stored photos, or resetting saved settings fails, the panel reports the error.
+  - **Lazy expiration**: Expired sessions are pruned on subsequent reads or writes; if the module stays idle, expired data may remain in local storage until next access, though it will not be reused.
+  - **Isolation boundary**: Provider switching clears and isolates only the follow-up history stored locally by this module. If iOS sends a full prior conversation inside the request body, the script still forwards it to the active provider.
+
+- **Bundle slimming**: `bundle-options.mjs` strips `desc` and `options` from `src/arguments.mjs` when bundling runtime scripts (keeping only `name` and `value`), while the five generated platform config files keep full descriptions.
 
 ## Disclaimer
 

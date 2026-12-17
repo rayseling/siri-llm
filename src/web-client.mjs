@@ -16,6 +16,13 @@
 export function client(boot) {
 	"use strict";
 
+	// 令牌已读入内存，立即从地址栏和当前历史记录移除 ?t=...（刷新后需从设置重新打开）
+	if (typeof history !== "undefined" && typeof history.replaceState === "function" && typeof location !== "undefined" && location.search) {
+		try {
+			history.replaceState(null, "", location.pathname + (location.hash || ""));
+		} catch {}
+	}
+
 	const SEP = " · ";
 	const SVG_NS = "http://www.w3.org/2000/svg";
 	const app = document.getElementById("app");
@@ -513,7 +520,7 @@ export function client(boot) {
 					after: () => {},
 				}),
 				textRow({ title: "User-Agent", name: field("UserAgent"), placeholder: view.defaults.userAgent }),
-				areaRow({ title: "额外请求头", hint: "一行一个「名称: 值」，值只能是英文。", value: val(field("Headers")), placeholder: "HTTP-Referer: https://example.com\nX-Title: Siri", rows: 3, oninput: event => edit(field("Headers"), event.target.value) }),
+				areaRow({ title: "额外请求头", hint: "一行一个「名称: 值」，值只能是英文。认证类请求头会显示为 [已保存]；更换地址时会自动清除，需重新填写。", value: val(field("Headers")), placeholder: "HTTP-Referer: https://example.com\nX-Title: Siri", rows: 3, oninput: event => edit(field("Headers"), event.target.value) }),
 				areaRow({ title: "额外请求体参数", hint: "写成 JSON 对象，会合并进每次请求，同名的以这里为准。\n推理模型想关掉思考，一般在这里加一个参数，具体看服务商的文档。", value: val(field("Body")), placeholder: '{"enable_thinking": false}', rows: 3, oninput: event => edit(field("Body"), event.target.value) }),
 			);
 			if (item.format === "openai" || item.format === "azure") {
@@ -749,9 +756,18 @@ export function client(boot) {
 			["DEBUG", "调试"],
 			["ALL", "全部"],
 		].map(([value, text]) => ({ value, label: text }));
+		const ttl = view.limits?.sessionTTL ?? { default: 600, min: 0, max: 3600 };
 		const rows = [
 			textRow({ title: "最多等待（秒）", name: "Timeout", placeholder: String(view.limits.timeout.default), numeric: true }),
 			textRow({ title: "回答长度上限", name: "MaxTokens", placeholder: "不限制", numeric: true }),
+			textRow({ title: "上下文保留（秒）", name: "SessionTTL", placeholder: String(ttl.default), numeric: true }),
+			row(
+				label("追问保存照片"),
+				switchControl(val("SaveSessionImages") === "1", "追问保存照片", next => {
+					edit("SaveSessionImages", next ? "1" : "0");
+					renderOne("general");
+				}),
+			),
 			textRow({ title: "请求策略", name: "Policy", placeholder: "自动" }),
 			textRow({ title: "账号名", name: "AccountText", placeholder: "{model} · {balance}" }),
 			selectRow({ title: "日志等级", name: "LogLevel", options: levels, fallback: "WARN", after: () => {} }),
@@ -759,17 +775,18 @@ export function client(boot) {
 		return group(
 			"通用",
 			rows,
-			"最多等待：要等模型写完才会显示，范围 " + view.limits.timeout.min + " 到 " + view.limits.timeout.max + "。\n请求策略：连不上时，填你的代理策略组名称。\n账号名：显示在 iOS 设置里千问的账号处。可以用 {provider} 服务商、{model} 模型名、{balance} 余额，用「 · 」隔开；某一段是空的就不显示。",
+			"最多等待：要等模型写完才会显示，范围 " + view.limits.timeout.min + " 到 " + view.limits.timeout.max + "。\n上下文保留：追问前文保留时间，范围 " + ttl.min + " 到 " + ttl.max + " 秒（过期后在下次读写时清理），填 0 不保存并清旧历史；切换服务商仅清空并隔离本地历史。\n追问保存照片：默认关闭，仅保留文字上下文。\n请求策略：连不上时，填你的代理策略组名称。\n账号名：显示在 iOS 设置里千问的账号处。可以用 {provider} 服务商、{model} 模型名、{balance} 余额，用「 · 」隔开；某一段是空的就不显示。",
 		);
 	};
 
 	const maintenanceCard = () => {
 		const count = view.saved.filter(name => !name.startsWith("Custom")).length;
 		const customs = idsOf(saved).length;
+		const sessions = view.stats?.sessions ?? 0;
 		return card(
 			{ title: "维护" },
-			list([actionRow(button({ text: "清除统计", onclick: clearStats }), button({ text: "恢复为" + source.name, danger: true, onclick: resetAll }))]),
-			foot([count ? "面板里保存了 " + count + " 项设置，它们优先于" + source.name + "。" : "还没有在面板里保存过设置，现在用的都是" + source.name + "。", customs ? "另有 " + customs + " 个自定义服务商，恢复时会保留。" : ""].filter(Boolean).join("\n")),
+			list([actionRow(button({ text: "清除对话历史", onclick: clearHistory }), button({ text: "清除统计", onclick: clearStats })), actionRow(button({ text: "恢复为" + source.name, danger: true, onclick: resetAll }))]),
+			foot([count ? "面板里保存了 " + count + " 项设置，它们优先于" + source.name + "。" : "还没有在面板里保存过设置，现在用的都是" + source.name + "。", customs ? "另有 " + customs + " 个自定义服务商，恢复时会保留。" : "", sessions ? "当前保留了 " + sessions + " 段对话上下文。" : ""].filter(Boolean).join("\n")),
 		);
 	};
 
@@ -935,10 +952,23 @@ export function client(boot) {
 		notice("链接已过期", "回到 iOS 设置，点千问的「反馈与申诉」。\n会重新打开设置面板。");
 	}
 
+	const credOrigins = () => {
+		const out = {};
+		const add = urlKey => {
+			if (!Object.hasOwn(draft, urlKey)) out[urlKey] = view?.origins?.[urlKey] ?? "";
+		};
+		if (draft.RelayKey) add("RelayURL");
+		for (const name of Object.keys(draft)) {
+			const match = draft[name] && /^Custom_([a-z0-9]{3,12})_(?:Key|Headers)$/.exec(name);
+			if (match) add(fieldName(match[1], "URL"));
+		}
+		return Object.keys(out).length ? { expectedOrigins: out } : {};
+	};
+
 	async function save() {
 		saving = true;
 		syncBar();
-		const result = await api("save", { set: draft });
+		const result = await api("save", { set: draft, ...credOrigins() });
 		saving = false;
 		if (!result.ok) {
 			syncBar();
@@ -949,7 +979,7 @@ export function client(boot) {
 		ui.promptMode = {};
 		renderAll();
 		syncBar();
-		toast("已保存");
+		toast(result.warning || "已保存", result.warning ? "bad" : "");
 		refreshBalance();
 	}
 
@@ -995,7 +1025,7 @@ export function client(boot) {
 		ui.testResult = null;
 		renderOne("hero");
 		renderOne("test");
-		ui.testResult = await api("test", { values: draft, prompt: ui.testText });
+		ui.testResult = await api("test", { values: draft, prompt: ui.testText, ...credOrigins() });
 		ui.testBusy = false;
 		renderOne("hero");
 		renderOne("test");
@@ -1006,9 +1036,22 @@ export function client(boot) {
 		ui.drawBusy = true;
 		ui.drawResult = null;
 		renderOne("image");
-		ui.drawResult = await api("draw", { values: draft, prompt: ui.drawText });
+		ui.drawResult = await api("draw", { values: draft, prompt: ui.drawText, ...credOrigins() });
 		ui.drawBusy = false;
 		renderOne("image");
+	}
+
+	async function clearHistory() {
+		if (!(await ask("清除对话历史", "清除本地保存的全部追问上下文？", { confirm: "清除" }))) return;
+		const result = await api("clear-sessions");
+		if (!result.ok) {
+			toast(result.error || "清除对话历史失败。", "bad");
+			reloadStatus().then(() => renderOne("maintenance"));
+			return;
+		}
+		applyRuntime(result);
+		renderOne("maintenance");
+		toast("已清除");
 	}
 
 	async function clearStats() {
@@ -1029,7 +1072,7 @@ export function client(boot) {
 		ui.promptMode = {};
 		renderAll();
 		syncBar();
-		toast("已恢复");
+		toast(result.warning || "已恢复", result.warning ? "bad" : "");
 	}
 
 	// ---------- 弹层：选择模型、添加服务商 ----------
@@ -1122,7 +1165,7 @@ export function client(boot) {
 			items.replaceChildren(...rows);
 		}
 
-		const result = await api("models", { values: draft, target });
+		const result = await api("models", { values: draft, target, ...credOrigins() });
 		if (ui.sheet !== sheet) return;
 		if (!result.ok) {
 			body.replaceChildren(h("p", { class: "sheet-note bad" }, result.error));

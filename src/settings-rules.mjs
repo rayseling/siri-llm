@@ -1,4 +1,4 @@
-import { IMAGE_PROVIDERS, TIMEOUT, normalizeRelayURL } from "./config.mjs";
+import { IMAGE_PROVIDERS, SESSION_TTL, TIMEOUT, normalizeRelayURL } from "./config.mjs";
 import { FORMATS, MAX_CUSTOM, TOKEN_FIELDS, VISION_MODES, isCustomId, parseBody, parseCustomName, parseHeaders, parseProviderId } from "./custom.mjs";
 import { FEATURES } from "./features.mjs";
 import { PROVIDERS, resolveProviderName } from "./providers.mjs";
@@ -125,6 +125,7 @@ const RULES = {
 	},
 	MaxTokens: integer("回答长度上限", 1, 1_000_000),
 	Timeout: integer("最多等待的秒数", TIMEOUT.min, TIMEOUT.max),
+	SessionTTL: integer("对话上下文保留秒数", SESSION_TTL.min, SESSION_TTL.max),
 	Policy: raw => singleLine(raw, "请求策略", LIMIT.line),
 	AccountText: raw => singleLine(raw, "账号名格式", LIMIT.line),
 	LogLevel: raw => {
@@ -142,9 +143,10 @@ RULES.VisionPrompt = raw => {
 	const out = RULES.SystemPrompt(raw);
 	return out.error ? fail(out.error.replace("系统提示词", "视觉智能提示词")) : out;
 };
-// 接管项的开关，和联网搜索的开关
+// 接管项的开关、联网搜索开关、追问保存照片开关
 for (const { arg } of FEATURES) RULES[arg] = toggle;
 RULES.WebSearch = toggle;
+RULES.SaveSessionImages = toggle;
 // 每家服务商的密钥和模型名称
 for (const { arg, label } of Object.values(PROVIDERS)) {
 	RULES[`${arg}Key`] = secret(`${label} 的密钥`);

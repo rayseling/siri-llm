@@ -89,6 +89,7 @@ export async function getBalance(cfg, { force = false, timeout = 5 } = {}) {
 			method: "GET",
 			headers: { Authorization: `Bearer ${cfg.key}`, Accept: "application/json", "User-Agent": USER_AGENT },
 			timeout,
+			redirection: false,
 			...(cfg.policy && { policy: cfg.policy }),
 		});
 		if (response.status < 200 || response.status >= 300) throw new Error(`HTTP ${response.status}`);

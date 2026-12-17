@@ -56,5 +56,7 @@ export const ARGUMENTS = [
 	{ name: "EnableCompose", value: "1", options: ON_OFF, desc: ["[接管] 写作工具里的「撰写」", "    ├ 1: 用你的模型来写（默认）", "    └ 0: 原样交给千问"] },
 	{ name: "EnableVision", value: "1", options: ON_OFF, desc: ["[接管] 视觉智能（相机识图）", "    ├ 1: 用你的模型识图（默认），模型必须能识图", "    └ 0: 原样交给千问"] },
 	{ name: "EnableAccount", value: "1", options: ON_OFF, desc: ["[接管] 设置页里的账号名", "    ├ 1: 显示「模型名 · 余额」（默认）", "    └ 0: 显示千问原来的账号"] },
+	{ name: "SessionTTL", value: "600", desc: ["[隐私] 对话上下文保留（秒）", "追问时保留前文的时间，默认 600 秒（10 分钟），过期后在下次读写时清理。", "范围 0 到 3600，填 0 不保存并清除旧历史。"] },
+	{ name: "SaveSessionImages", value: "0", options: ON_OFF, desc: ["[隐私] 追问时保存照片", "    ├ 1: 将照片一并存入本地，方便连续看图追问", "    └ 0: 不保存照片，仅保留文字上下文（默认）"] },
 	{ name: "LogLevel", value: "WARN", options: ["OFF", "ERROR", "WARN", "INFO", "DEBUG", "ALL"], desc: ["[调试] 日志等级", "    ├ OFF: 关闭", "    ├ ERROR: 只记录错误", "    ├ WARN: 警告及以上（默认）", "    ├ INFO: 信息及以上", "    ├ DEBUG: 调试", "    └ ALL: 全部"] },
 ];

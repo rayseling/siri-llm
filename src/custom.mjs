@@ -130,6 +130,91 @@ const RESERVED_HEADERS = ["host", "content-length", "transfer-encoding", "connec
 const HEADER_LIMIT = { count: 10, name: 60, value: 400 };
 const BODY_LIMIT = 4000;
 const UNSAFE_KEYS = ["__proto__", "constructor", "prototype"];
+/** 敏感请求头返回给前端时的占位值（含非 ASCII 字符，parseHeaders 不会接受它作为真实头值） */
+export const REDACTED_HEADER = "[已保存]";
+const SENSITIVE_HEADER = /(auth|key|token|secret|cookie|pass|credential|session|bearer|signature)/i;
+
+/** 判断请求头名称是否可能携带凭据或会话信息 */
+export const isSensitiveHeader = name => SENSITIVE_HEADER.test(String(name ?? "").trim());
+
+/**
+ * 将多行额外请求头中的敏感头值替换为占位符，供设置面板展示。
+ * @param {string} raw 原始多行请求头
+ * @returns {string} 脱敏后的多行文本
+ */
+export function maskHeadersText(raw) {
+	if (!raw) return "";
+	return String(raw)
+		.replace(/\r\n?/g, "\n")
+		.split("\n")
+		.map(line => {
+			const cut = line.indexOf(":");
+			if (cut <= 0) return line;
+			const name = line.slice(0, cut).trim();
+			return isSensitiveHeader(name) ? `${name}: ${REDACTED_HEADER}` : line;
+		})
+		.join("\n");
+}
+
+/**
+ * 去掉多行额外请求头中的所有敏感头（更换服务商地址时调用）。
+ * @param {string} raw 原始多行请求头
+ * @returns {string} 仅含非敏感头的多行文本
+ */
+export function stripSensitiveHeadersText(raw) {
+	if (!raw) return "";
+	return String(raw)
+		.replace(/\r\n?/g, "\n")
+		.split("\n")
+		.filter(line => {
+			const cut = line.indexOf(":");
+			if (cut <= 0) return Boolean(line.trim());
+			return !isSensitiveHeader(line.slice(0, cut));
+		})
+		.join("\n")
+		.trim();
+}
+
+/** 判断多行额外请求头中是否包含敏感头 */
+export function hasSensitiveHeader(raw) {
+	if (!raw) return false;
+	return String(raw)
+		.split(/\r?\n/)
+		.some(line => {
+			const cut = line.indexOf(":");
+			return cut > 0 && isSensitiveHeader(line.slice(0, cut));
+		});
+}
+
+/**
+ * 将前端提交的额外请求头中的 `[已保存]` 占位还原为旧值；仅在 origin 未变化时允许还原。
+ * @param {string} raw 前端提交的多行请求头
+ * @param {string} prevRaw 已保存的原始多行请求头
+ * @param {boolean} allowRestore 是否允许继承旧敏感头
+ * @returns {{ok:true,value:string}|{ok:false,error:string}} 还原结果或错误说明
+ */
+export function restoreHeadersText(raw, prevRaw, allowRestore) {
+	const prev = parseHeaders(prevRaw);
+	const prevMap = new Map(Object.entries(prev.ok ? prev.value : {}).map(([k, v]) => [k.toLowerCase(), v]));
+	const lines = String(raw ?? "").replace(/\r\n?/g, "\n").split("\n");
+	const out = [];
+	for (const line of lines) {
+		const cut = line.indexOf(":");
+		if (cut <= 0) {
+			out.push(line);
+			continue;
+		}
+		const name = line.slice(0, cut).trim();
+		const value = line.slice(cut + 1).trim();
+		if (value === REDACTED_HEADER && isSensitiveHeader(name)) {
+			if (!allowRestore) return { ok: false, error: `修改服务商地址后，请重新填写或删除请求头 ${name}。` };
+			const existing = prevMap.get(name.toLowerCase());
+			if (existing === undefined) return { ok: false, error: `请求头 ${name} 没有已保存的值，请重新填写。` };
+			out.push(`${name}: ${existing}`);
+		} else out.push(line);
+	}
+	return { ok: true, value: out.join("\n") };
+}
 
 /**
  * 整理「额外请求头」：一行一个，写成「名称: 值」，空行忽略。值只能是英文和符号（请求头里不能有中文）。
