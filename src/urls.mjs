@@ -5,10 +5,8 @@
 /** Azure OpenAI 没指定 api-version 时用的版本（正式发布的版本） */
 export const DEFAULT_AZURE_VERSION = "2024-10-21";
 
-/** Gemini 原生接口的地址前缀（画图用 :generateContent） */
+/** Gemini 原生接口的地址前缀（对话与画图均用 :generateContent） */
 export const GEMINI_ROOT = "https://generativelanguage.googleapis.com/v1beta";
-/** Gemini 原生 Interactions API 地址（v1 稳定版，用于官方 Gemini 联网搜索） */
-export const GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1/interactions";
 
 const isHost = host => {
 	const pattern = new RegExp(`^https://${host.replaceAll(".", "\\.")}(?:[/:?#]|$)`, "i");

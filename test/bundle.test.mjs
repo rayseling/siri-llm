@@ -50,9 +50,12 @@ test("打包文件：五个脚本，不依赖 Node（没有 require / import / p
 		assert.ok(!/^\s*(import|export)\s/m.test(text), `${name} 不应有 ES 模块语句`);
 		assert.ok(!text.includes("node-fetch") && !text.includes("fetch-cookie"), `${name} 不应带进 Node 专用依赖`);
 		assert.ok(!/[^\x00-\x7f]/.test(text), `${name} 应该只含 ASCII（中文被转义），避免编码问题`);
-		assert.ok(text.length < 200_000, `${name} 太大：${text.length}`);
+		// 上游 b2ee15a 原版 SiriLLM.web.js 已达 189 KB，合入全部安全与隐私加固并经无损瘦身后约 205 KB，护栏放宽至 230 KB
+		assert.ok(text.length < 230_000, `${name} 太大：${text.length}`);
 	}
 	assert.ok(!code["SiriLLM.web.js"].includes("\\u5728\\u5b98\\u65b9\\u5f00\\u53d1\\u8005\\u5e73\\u53f0\\u521b\\u5efa"), "运行时脚本不应打包 arguments.mjs 的参数说明");
+	assert.ok(!code["SiriLLM.web.js"].includes("qwenapp-apple-tqa"), "设置面板脚本不应反向拉入 siri.mjs");
+	assert.ok(code["SiriLLM.web.js"].includes("-webkit-backdrop-filter") && code["SiriLLM.web.js"].includes("-webkit-mask-composite:xor"), "CSS 无损压缩后应保留 Safari 关键前缀");
 });
 
 test("打包文件：都是严格模式，由选项固定，不随上级目录里的 tsconfig 变", () => {
@@ -358,33 +361,30 @@ test("请求脚本（打包后）：DeepSeek 打开联网搜索后带联网工�
 	assert.deepEqual(up.requests[0].body.thinking, { type: "disabled" });
 });
 
-test("请求脚本（打包后）：Gemini 仅开 WebSearch=1 不联网，打开独立 GeminiWebSearch=1 后走 Interactions API v1", async t => {
-	const up = await startUpstream((req, res) =>
-		req.url === "/v1/interactions"
-			? reply(res, {
-					object: "interaction",
-					status: "completed",
-					steps: [{ type: "model_output", content: [{ type: "text", text: "Gemini 联网回答", annotations: [{ type: "url_citation", url: "https://ai.google.dev/news", title: "Google AI" }] }] }],
-				})
-			: reply(res, { choices: [{ message: { role: "assistant", content: "普通回答" } }] }),
+test("请求脚本（打包后）：内置 Gemini 走原生 :generateContent，打开 WebSearch=1 后带 google_search 并写入来源卡片", async t => {
+	const up = await startUpstream((_, res) =>
+		reply(res, {
+			candidates: [
+				{
+					content: { role: "model", parts: [{ thought: true, text: "先查一下" }, { text: "Gemini 联网回答" }] },
+					finishReason: "STOP",
+					groundingMetadata: { groundingChunks: [{ web: { uri: "https://ai.google.dev/news", title: "Google AI" } }] },
+				},
+			],
+		}),
 	);
 	t.after(() => up.close());
 	const surge = createSurge();
 	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
 
-	const legacy = await runBundle("SiriLLM.request.js", { surge, body: siriBody([{ type: "text", text: "你好" }]), argument: argString({ Provider: "gemini", GeminiKey: "AIza-bundle", WebSearch: "1" }) });
-	assert.equal(joinDeltas(parseFrames(legacy.response.body)).json.content, "普通回答");
-	assert.equal(up.requests[0].url, "/v1beta/openai/chat/completions");
-
-	const out = await runBundle("SiriLLM.request.js", { surge, body: siriBody([{ type: "text", text: "Gemini 最新消息" }]), argument: argString({ Provider: "gemini", GeminiKey: "AIza-bundle", GeminiWebSearch: "1" }) });
+	const out = await runBundle("SiriLLM.request.js", { surge, body: siriBody([{ type: "text", text: "Gemini 最新消息" }]), argument: argString({ Provider: "gemini", GeminiKey: "AIza-bundle", WebSearch: "1" }) });
 	const frames = parseFrames(out.response.body);
 	assert.equal(joinDeltas(frames).json.content, "Gemini 联网回答");
 	const added = frames.filter(f => f.event.endsWith("text.annotations[].added"));
 	assert.equal(added.length, 1);
 	assert.equal(added[0].data[added[0].event].annotation.url_citation.url, "https://ai.google.dev/news");
-	assert.equal(up.requests[1].url, "/v1/interactions");
-	assert.equal(up.requests[1].headers["x-goog-api-key"], "AIza-bundle");
-	assert.equal(up.requests[1].headers.authorization, undefined);
-	assert.equal(up.requests[1].body.store, false);
-	assert.deepEqual(up.requests[1].body.tools, [{ type: "google_search" }]);
+	assert.equal(up.requests[0].url, "/v1beta/models/gemini-3.5-flash-lite:generateContent");
+	assert.equal(up.requests[0].headers["x-goog-api-key"], "AIza-bundle");
+	assert.equal(up.requests[0].headers.authorization, undefined);
+	assert.deepEqual(up.requests[0].body.tools, [{ google_search: {} }]);
 });

@@ -1,6 +1,6 @@
 import { secondsLeft } from "./budget.mjs";
 import { BLANK_REFINEMENTS, composeSystem, splitCompose } from "./compose.mjs";
-import { resolveConfig, resolveSessionTTL, sessionScopeOf } from "./config.mjs";
+import { defaultSystemPrompt, resolveConfig, resolveSessionTTL, sessionScopeOf } from "./config.mjs";
 import { FEATURE_NAMES, identifyFeature, isEnabled } from "./features.mjs";
 import { headerOf } from "./headers.mjs";
 import { IMAGE_TOOL, canEditImages, generateImage, publishImage, sourceImages } from "./image.mjs";
@@ -66,20 +66,19 @@ function readRequest(raw, headers) {
 
 /**
  * 请求模型。上游不接受工具时一级一级去掉再试：画图和联网都带着的话，先只去掉联网工具（画图照旧），还不行再全去掉（这时只能聊天，不能画图、不能联网搜索）。
- * @param {object} cfg resolveConfig 的成功结果（有 serverTools 的话一并带上）
+ * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} input 内部消息
- * @param {object[]|undefined} tools 可以让模型调用的工具
+ * @param {{tools?:object[],serverTools?:object[],system?:string}} options 工具与可选系统提示词覆盖
  * @param {() => number} left 还剩多少秒
  * @returns {Promise<{text:string,toolCalls:object[],annotations?:object[]}>} 模型的回答
  */
-async function askModel(cfg, input, tools, left) {
-	const { serverTools } = cfg;
+async function askModel(cfg, input, { tools, serverTools, system }, left) {
 	const steps = [{ tools, serverTools }];
 	if (tools && serverTools) steps.push({ tools });
 	if (tools || serverTools) steps.push({});
 	for (const [index, step] of steps.entries()) {
 		try {
-			return await callModel(cfg, input, { ...step, timeout: left() });
+			return await callModel(cfg, input, { ...step, ...(system !== undefined && { system }), timeout: left() });
 		} catch (error) {
 			if (index === steps.length - 1 || !toolsRejected(error) || left() < MIN_SECONDS) throw error;
 			log.warn(steps[index + 1].tools ? "上游不接受联网搜索工具，这次不联网（画图照常）" : "模型或中转不支持工具调用，改用普通对话（不能画图，也不能联网搜索）");
@@ -103,11 +102,15 @@ async function drawImage(cfg, messages, call, replyText, left) {
 	if (!prompt) return fail("模型没有给出画图的描述。");
 	if (left() < MIN_SECONDS) return fail(`等待时间不够了，请在${PARAMS}里把 Timeout 调大一些。`);
 	const hasLatestPhoto = Boolean(messages.at(-1)?.parts.some(part => part.type === "image"));
-	const useInput = call.arguments?.use_input_images === true || (call.arguments?.use_input_images !== false && hasLatestPhoto && canEditImages(cfg.image));
-	const images = useInput ? sourceImages(messages) : [];
+	const hasPrevGenerated = Boolean(messages.at(-2)?.role === "assistant" && messages.at(-2)?.parts.some(part => part.type === "image_ref"));
+	const useInput = call.arguments?.use_input_images === true || (call.arguments?.use_input_images !== false && (hasLatestPhoto || hasPrevGenerated) && canEditImages(cfg.image));
+	let images = useInput ? sourceImages(messages) : [];
 	if (images.length) log.info(`改图：附带原图 ${images.length} 张`);
 	try {
-		const bytes = await generateImage(cfg.image, prompt, { timeout: left(), policy: cfg.policy, images });
+		// 发出请求后即释放本地引用，避免旧图 base64 与新图解码/落盘重叠占满代理扩展内存
+		const pending = generateImage(cfg.image, prompt, { timeout: left(), policy: cfg.policy, images });
+		images = null;
+		const bytes = await pending;
 		return { ok: true, kind: "image", text: caption, image: { ...publishImage(bytes), prompt } };
 	} catch (error) {
 		return fail(reasonOf(error));
@@ -133,7 +136,7 @@ async function compose(cfg, messages, started) {
 }
 
 /**
- * 处理视觉智能（相机识图）：用户消息里只有一张照片。模型不能识图时直接说明、不去问模型；能识图就用视觉智能提示词，不带任何工具。
+ * 处理视觉智能（相机识图）：用户消息里只有一张照片。模型不能识图时直接说明、不去问模型；能识图就用视觉智能提示词，开启联网搜索时附带来源卡片（不画图）。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} messages 内部消息
  * @param {number} started 开始时间（毫秒），用来算还剩多少时间
@@ -141,8 +144,9 @@ async function compose(cfg, messages, started) {
  */
 async function see(cfg, messages, started) {
 	if (!cfg.vision) return { ok: false, kind: "text", text: noVisionText(cfg), error: "当前模型不支持识图" };
+	const left = () => secondsLeft(started, cfg.timeout);
 	try {
-		const reply = await callModel(cfg, messages, { system: cfg.visionPrompt, timeout: secondsLeft(started, cfg.timeout) });
+		const reply = await askModel(cfg, messages, { serverTools: cfg.serverTools, system: cfg.visionPrompt }, left);
 		const text = reply.text.trim();
 		return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : failure(cfg, "模型没有返回内容。");
 	} catch (error) {
@@ -150,8 +154,20 @@ async function see(cfg, messages, started) {
 	}
 }
 
+/** 服务端联网工具与画图工具不能同请求共存时，由模型自主触发联网搜索的轻量路由工具 */
+const SEARCH_TOOL = {
+	name: "search_web",
+	description: "上网搜索最新或实时信息。当用户询问新闻、天气、日期事件、价格、汇率、赛事、近期动态，或任何超出你知识范围、需要联网核实的实时事实时调用，不要靠猜测回答。",
+	parameters: {
+		type: "object",
+		properties: { query: { type: "string", description: "用于联网搜索的关键词" } },
+		required: ["query"],
+	},
+};
+const PROMPT_SEARCH = "用户询问最新新闻、天气、价格、汇率、赛事等实时信息或不确定的事实时，调用 search_web 工具上网搜索。";
+
 /**
- * 处理一次问话：先问模型，如果模型要画图再去画。
+ * 处理一次问话：先问模型，如果模型要画图再去画；当联网与画图不能同请求共存时，由模型在首轮自主选择调用 generate_image 或 search_web，不做硬编码词表校验。
  * @param {object} cfg resolveConfig 的成功结果
  * @param {object[]} messages 内部消息
  * @param {number} started 开始时间（毫秒），用来算还剩多少时间
@@ -161,20 +177,35 @@ async function converse(cfg, messages, started) {
 	const left = () => secondsLeft(started, cfg.timeout);
 	const input = cfg.vision ? messages : stripImages(messages);
 	const fail = reason => failure(cfg, reason);
+	const canDraw = cfg.image?.ok === true;
+	const split = Boolean(cfg.toolsExclusive && canDraw && cfg.serverTools);
+	const isDefaultDrawPrompt = cfg.system === defaultSystemPrompt(true);
+	const tools = canDraw ? (split ? [IMAGE_TOOL, SEARCH_TOOL] : [IMAGE_TOOL]) : undefined;
+	const serverTools = split ? undefined : cfg.serverTools;
+	const system = split && isDefaultDrawPrompt ? `${cfg.system}\n${PROMPT_SEARCH}` : undefined;
 
 	let reply;
 	try {
-		reply = await askModel(cfg, input, cfg.image?.ok ? [IMAGE_TOOL] : undefined, left);
+		reply = await askModel(cfg, input, { tools, serverTools, system }, left);
 	} catch (error) {
 		return failure(cfg, reasonOf(error), imageHint(error));
 	}
-	const call = reply.toolCalls.find(item => item.name === IMAGE_TOOL.name);
-	if (call) return drawImage(cfg, messages, call, reply.text, left);
+	const drawCall = reply.toolCalls.find(item => item.name === IMAGE_TOOL.name);
+	if (drawCall) return drawImage(cfg, messages, drawCall, reply.text, left);
+	if (split && reply.toolCalls.some(item => item.name === SEARCH_TOOL.name)) {
+		if (left() < MIN_SECONDS) return reply.text.trim() ? { ok: true, kind: "text", text: reply.text.trim() } : fail(`等待时间不够了，请在${PARAMS}里把 Timeout 调大一些。`);
+		log.info("联网意图：本次改用服务端联网搜索");
+		try {
+			reply = await askModel(cfg, input, { serverTools: cfg.serverTools, system: isDefaultDrawPrompt ? defaultSystemPrompt(false) : undefined }, left);
+		} catch (error) {
+			return failure(cfg, reasonOf(error), imageHint(error));
+		}
+	}
 	const text = reply.text.trim();
-	return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }), ...(reply.steps && { geminiSteps: reply.steps }) } : fail("模型没有返回内容。");
+	return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : fail("模型没有返回内容。");
 }
 
-/** 抽取消息中除照片占位外的纯文本，用于完整历史请求对齐本地会话以补回 geminiSteps */
+/** 抽取消息纯文本（排除照片占位），用于完整历史追问对齐本地会话以补回生成图引用 image_ref */
 const plainTextOf = m =>
 	(m?.parts ?? [])
 		.filter(p => p?.type === "text" && p.text !== IMAGE_GONE)
@@ -186,13 +217,13 @@ const hasGoneImage = m => (m?.parts ?? []).some(p => p?.type === "text" && p.tex
 const sameImages = (a, b) => a.length === b.length && a.every((img, i) => img.mime === b[i].mime && img.data === b[i].data);
 const sameTurn = (storedMsg, askedMsg) => {
 	if (storedMsg?.role !== askedMsg?.role || plainTextOf(storedMsg) !== plainTextOf(askedMsg)) return false;
-	// 本地未保存原图（存在 IMAGE_GONE 占位）时无法确认图片一致性，跳过签名恢复
+	// 本地未保存原图（存在 IMAGE_GONE 占位）时无法确认照片内容一致，放弃恢复旧生成图引用
 	if (hasGoneImage(storedMsg) || hasGoneImage(askedMsg)) return false;
 	return sameImages(imagesOf(storedMsg), imagesOf(askedMsg));
 };
 
-/** 客户端在追问里自带完整历史时，与本地会话对齐并补回对应轮次的 geminiSteps（不重复拼接正文） */
-function restoreGeminiSteps(asked, stored) {
+/** 客户端在追问里自带完整历史时，与本地会话对齐并补回对应轮次的生成图引用 image_ref（不重复拼接正文） */
+function restoreImageRefs(asked, stored) {
 	if (!Array.isArray(stored) || stored.length === 0) return { messages: asked, restored: 0 };
 	const historyLen = asked.length > 0 && asked.at(-1).role === "user" ? asked.length - 1 : asked.length;
 	if (historyLen <= 0) return { messages: asked, restored: 0 };
@@ -202,11 +233,11 @@ function restoreGeminiSteps(asked, stored) {
 	for (let i = 0; i < overlap; i++) if (!sameTurn(stored[storedStart + i], asked[askedStart + i])) return { messages: asked, restored: 0 };
 	let restored = 0;
 	const messages = asked.map((m, index) => {
-		if (index < askedStart || index >= historyLen || m.role !== "assistant" || Array.isArray(m.geminiSteps)) return m;
-		const prev = stored[storedStart + (index - askedStart)];
-		if (!Array.isArray(prev?.geminiSteps) || prev.geminiSteps.length === 0) return m;
-		restored++;
-		return { ...m, geminiSteps: prev.geminiSteps };
+		if (index < askedStart || index >= historyLen || m.role !== "assistant" || m.parts.some(p => p.type === "image_ref")) return m;
+		const refs = (stored[storedStart + (index - askedStart)]?.parts ?? []).filter(p => p.type === "image_ref");
+		if (refs.length === 0) return m;
+		restored += refs.length;
+		return { ...m, parts: [...m.parts, ...refs] };
 	});
 	return { messages, restored };
 }
@@ -222,13 +253,14 @@ function restoreGeminiSteps(asked, stored) {
 function openSession(url, asked, sessionOpts) {
 	const id = sessionIdOf(url);
 	if (!id) return { session: { id: newSessionId(), resumed: false }, messages: asked };
-	const stored = recallConversation(id, sessionOpts);
-	// 请求里已经带着之前的回答，说明发来的就是完整的对话：不再拼接正文，仅在对齐匹配时补回本地保存的 geminiSteps
+	// 请求里已经带着之前的回答，说明发来的就是完整的对话：不再拼接正文，仅在对齐匹配时补回本地保存的 image_ref 支持连续改图
 	if (asked.some(message => message.role === "assistant")) {
-		const { messages, restored } = restoreGeminiSteps(asked, stored);
-		if (restored > 0) log.info(`追问（完整历史）：已从本地补回 ${restored} 轮 Gemini 原始步骤`);
+		const stored = sessionOpts?.ttlMs > 0 ? recallConversation(id, sessionOpts) : [];
+		const { messages, restored } = restoreImageRefs(asked, stored);
+		if (restored > 0) log.info(`追问（完整历史）：已从本地补回 ${restored} 条生成图引用`);
 		return { session: { id, resumed: true }, messages };
 	}
+	const stored = recallConversation(id, sessionOpts);
 	const photos = stored.flatMap(message => message.parts).filter(part => part.type === "image").length;
 	if (stored.length) log.info(`追问：带上前文 ${stored.length} 条，照片 ${photos} 张`);
 	else if (sessionOpts?.ttlMs === 0) log.info("追问：已关闭上下文保留（SessionTTL=0），只按这一句回答");
@@ -297,9 +329,6 @@ export async function run() {
 		const { session, messages } = cfg.ok ? openSession(globalThis.$request?.url, request.messages, sessionOpts) : { session: { id: existingId || newSessionId(), resumed: Boolean(existingId) }, messages: request.messages };
 		activeSession = session;
 		const started = Date.now();
-		if (cfg.ok && feature === "chat" && cfg.provider === "gemini" && args.GeminiWebSearch === "1" && !cfg.serverTools) {
-			log.warn(`Gemini 模型 ${cfg.model} 不支持 v1 原生搜索（仅正式版），本次按普通对话发送`);
-		}
 		const outcome = cfg.ok ? await (mode === "compose" ? compose : feature === "vision" ? see : converse)(cfg, messages, started) : { ok: false, kind: "text", text: lines("还没配置好", `原因：${cfg.error}`, `处理：${FIX_HINT}`), error: cfg.error };
 		const ms = Date.now() - started;
 		recordRequest({ ok: outcome.ok, kind: outcome.kind, feature, provider: cfg.provider, label: cfg.label, model: cfg.model, ms, chars: outcome.text.length, error: outcome.error });
@@ -316,8 +345,11 @@ export async function run() {
 				if (!unchanged) {
 					log.info("对话历史或隐私设置已在请求期间变更，跳过保存本次上下文");
 				} else {
+					// 模型看不见照片或未开启照片留存时不存照片；生成图仅记录轻量本地引用，供追问连续改图使用
 					const talk = cfg.vision && cfg.saveSessionImages && latestSaveImages ? messages : stripImages(messages, IMAGE_GONE);
-					rememberConversation(session.id, [...talk, { role: "assistant", parts: [{ type: "text", text: outcome.text }], ...(outcome.geminiSteps && { geminiSteps: outcome.geminiSteps }) }], {
+					const assistantParts = [{ type: "text", text: outcome.text }];
+					if (outcome.kind === "image" && outcome.image?.id) assistantParts.push({ type: "image_ref", id: outcome.image.id, mime: outcome.image.mime });
+					rememberConversation(session.id, [...talk, { role: "assistant", parts: assistantParts }], {
 						ttlMs: latestTTL * 1000,
 						scope: cfg.sessionScope,
 						saveImages: latestSaveImages,

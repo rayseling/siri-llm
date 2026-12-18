@@ -1199,3 +1199,294 @@ test("保存过程中目标地址变化或重读返回 null 时，写入前二�
 	}
 	assert.equal(readSettings().RelayKey, undefined);
 });
+
+test("上游同步加固：原生 Gemini 对话与列模型遇到 302 重定向均阻止自动跳转以保护 x-goog-api-key", async t => {
+	const up = await startUpstream((_, res) => {
+		res.writeHead(302, { Location: "https://evil.example/steal" });
+		res.end();
+	});
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	fresh({ Provider: "gemini", GeminiKey: "AIza-secret-redir" });
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+	const cfg = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-secret-redir" });
+	await assert.rejects(() => callModel(cfg, [{ role: "user", parts: [{ type: "text", text: "hi" }] }]), /重定向（HTTP 302）/);
+	await assert.rejects(() => listModels(cfg), /重定向（HTTP 302）/);
+	assert.equal(surge.calls.length, 2);
+	assert.ok(surge.calls.every(c => c.redirection === false), "原生 Gemini 请求必须显式关闭自动重定向");
+});
+
+test("上游同步加固：修改 ThinkingLevel / ImageThinkingLevel 无需 expectedOrigins，正常保存并回显", async () => {
+	fresh({ Provider: "gemini", GeminiKey: "AIza-k", ImageProvider: "gemini" });
+	const res = await api("save", { set: { ThinkingLevel: "medium", ImageThinkingLevel: "high" } });
+	assert.equal(res.ok, true);
+	assert.equal(res.values.ThinkingLevel, "medium");
+	assert.equal(res.values.ImageThinkingLevel, "high");
+	assert.ok(Array.isArray(res.thinkingCatalog) && res.thinkingCatalog.length > 0);
+	assert.deepEqual(readSettings(), { ThinkingLevel: "medium", ImageThinkingLevel: "high" });
+});
+
+test("上游同步加固：SaveSessionImages=0 时允许连续改图 image_ref，且清除历史或 SessionTTL=0 时一并清除", async t => {
+	const firstImg = fakePng(512, 512, 1200);
+	const editedImg = fakePng(512, 512, 1300);
+	let drawCount = 0;
+	const up = await startFakeProvider({
+		chat: () => ({
+			body: {
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: null,
+							tool_calls: [
+								{
+									id: "c1",
+									type: "function",
+									function: {
+										name: "generate_image",
+										arguments: JSON.stringify(drawCount === 0 ? { prompt: "a penguin", caption: "先画一只企鹅" } : { prompt: "add a hat", caption: "给企鹅加了帽子", use_input_images: true }),
+									},
+								},
+							],
+						},
+					},
+				],
+			},
+		}),
+		other: () => {
+			drawCount++;
+			const bytes = drawCount === 1 ? firstImg : editedImg;
+			return { body: { candidates: [{ content: { role: "model", parts: [{ inlineData: { mimeType: "image/png", data: Buffer.from(bytes).toString("base64") } }] }, finishReason: "STOP" }] } };
+		},
+	});
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	fresh();
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+	const args = { Provider: "relay", RelayURL: `${up.url}/v1`, RelayModel: "m", RelayKey: "k", ImageProvider: "gemini", GeminiKey: "AIza-edit", SaveSessionImages: "0" };
+
+	// 第一轮画图：默认 SaveSessionImages=0，写入 image_ref
+	surge.done.length = 0;
+	setInput({ body: siriBody([{ type: "text", text: "画一只企鹅" }]), argument: argString(args) });
+	await runRequest();
+	const firstFrames = parseFrames(surge.done[0].response.body);
+	const sid = firstFrames.find(f => f.event === "session.created").data["session.created"].id;
+	const saved1 = JSON.parse(surge.store.get("SiriLLMSessions"))[sid];
+	assert.equal(saved1.messages[1].parts.some(p => p.type === "image_ref"), true);
+
+	// 第二轮追问改刚画的图：成功取回本地图并传给 Gemini inlineData
+	surge.done.length = 0;
+	setInput({
+		url: `https://${SIRI_HOST}/v1/sessions/${sid}/responses`,
+		body: { ...siriBody([{ type: "text", text: "给它加顶帽子" }]), previous_choice_id: "choice_1" },
+		argument: argString(args),
+	});
+	await runRequest();
+	const secondDraw = up.requests.filter(r => r.url.includes(":generateContent"))[1];
+	assert.equal(secondDraw.body.contents[0].parts[0].inlineData.mimeType, "image/png");
+	assert.equal(secondDraw.body.contents[0].parts[0].inlineData.data, Buffer.from(firstImg).toString("base64"));
+
+	// 面板一键清除历史：image_ref 随会话彻底清除
+	await api("clear-sessions");
+	assert.equal(surge.store.has("SiriLLMSessions"), false);
+});
+
+test("上游同步加固：完整历史追问对齐本地会话补回 image_ref 实现连续改图，历史被改写时不误补", async t => {
+	const firstImg = fakePng(512, 512, 1200);
+	const editedImg = fakePng(512, 512, 1300);
+	let drawCount = 0;
+	const up = await startFakeProvider({
+		chat: () => ({
+			body: {
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: null,
+							tool_calls: [
+								{
+									id: "c1",
+									type: "function",
+									function: {
+										name: "generate_image",
+										arguments: JSON.stringify(drawCount === 0 ? { prompt: "a penguin", caption: "先画一只企鹅" } : { prompt: "add a scarf", caption: "给企鹅加了围巾", use_input_images: true }),
+									},
+								},
+							],
+						},
+					},
+				],
+			},
+		}),
+		other: () => {
+			drawCount++;
+			const bytes = drawCount === 1 ? firstImg : editedImg;
+			return { body: { candidates: [{ content: { role: "model", parts: [{ inlineData: { mimeType: "image/png", data: Buffer.from(bytes).toString("base64") } }] }, finishReason: "STOP" }] } };
+		},
+	});
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	fresh();
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+	const args = { Provider: "relay", RelayURL: `${up.url}/v1`, RelayModel: "m", RelayKey: "k", ImageProvider: "gemini", GeminiKey: "AIza-full", SaveSessionImages: "0" };
+
+	// 第一轮文生图
+	surge.done.length = 0;
+	setInput({ body: siriBody([{ type: "text", text: "画一只企鹅" }]), argument: argString(args) });
+	await runRequest();
+	const firstFrames = parseFrames(surge.done[0].response.body);
+	const sid = firstFrames.find(f => f.event === "session.created").data["session.created"].id;
+
+	// 第二轮携带完整历史追问（客户端只带文字，不含 image_ref）：应自动从本地补回 image_ref 并把第一轮生成图发给 Gemini 改图
+	surge.done.length = 0;
+	const fullHistory = JSON.stringify({
+		input: [
+			{ type: "message", message: { role: "user", content: [{ type: "text", text: "画一只企鹅" }] } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: JSON.stringify({ content: "先画一只企鹅", suggestions: ["", "", ""], summary: "企鹅" }) }] } },
+			{ type: "message", message: { role: "user", content: [{ type: "text", text: "给它加条围巾" }] } },
+		],
+	});
+	setInput({ url: `https://${SIRI_HOST}/v1/sessions/${sid}/responses`, body: fullHistory, argument: argString(args) });
+	await runRequest();
+	const draws = up.requests.filter(r => r.url.includes(":generateContent"));
+	assert.equal(draws.length, 2);
+	assert.equal(draws[1].body.contents[0].parts.length, 2, "完整历史追问应携带第一轮生成图 inlineData + 提示词");
+	assert.equal(draws[1].body.contents[0].parts[0].inlineData.data, Buffer.from(firstImg).toString("base64"));
+
+	// 若完整历史文本被改写（不匹配本地记录），不误补 image_ref（仅发纯提示词）
+	surge.done.length = 0;
+	const alteredHistory = JSON.stringify({
+		input: [
+			{ type: "message", message: { role: "user", content: [{ type: "text", text: "画一只小猫" }] } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "先画一只小猫" }] } },
+			{ type: "message", message: { role: "user", content: [{ type: "text", text: "给它加条围巾" }] } },
+		],
+	});
+	setInput({ url: `https://${SIRI_HOST}/v1/sessions/${sid}/responses`, body: alteredHistory, argument: argString(args) });
+	await runRequest();
+	const drawsAfter = up.requests.filter(r => r.url.includes(":generateContent"));
+	assert.equal(drawsAfter.length, 3);
+	assert.equal(drawsAfter[2].body.contents[0].parts.length, 1, "历史不匹配时不误带旧生成图");
+});
+
+test("上游同步加固：面板切换服务商或模型时自动重置不兼容的思考强度（防止隐藏控件后后台残留）", async () => {
+	// 1. 绘图从 Gemini（high）切到 OpenAI（不支持思考强度）：自动清空 ImageThinkingLevel 并可保存落盘
+	const panel = await openPanel({
+		args: { Provider: "claude", ClaudeKey: "sk-ant-1", ClaudeModel: "claude-sonnet-5-5", ThinkingLevel: "between_tools", ImageProvider: "gemini", GeminiKey: "AIza-1", ImageThinkingLevel: "high", OpenAIKey: "sk-o" },
+	});
+	panel.go("模型");
+	panel.choose(panel.select("绘图", "服务商"), "openai");
+	panel.button("保存").click();
+	await panel.settle();
+	assert.equal(readSettings().ImageProvider, "openai");
+	assert.equal(readSettings().ImageThinkingLevel, "", "切到 OpenAI 绘图后应自动清空残留的 ImageThinkingLevel");
+
+	// 2. 对话从 Claude Sonnet 5.5（between_tools）切到 Gemini（不支持 between_tools）：自动清空 ThinkingLevel
+	panel.choose(panel.select("对话模型", "服务商"), "gemini");
+	panel.button("保存").click();
+	await panel.settle();
+	assert.equal(readSettings().Provider, "gemini");
+	assert.equal(readSettings().ThinkingLevel, "", "切到 Gemini 对话后应自动清空残留的 between_tools");
+
+	// 3. DeepSeek 显式设置 ThinkingLevel="enabled" 在 DeepSeek 型号间切换时保留，切到别家服务商时自动清空
+	const dsPanel = await openPanel({
+		args: { Provider: "deepseek", DeepSeekKey: "sk-ds-1", ThinkingLevel: "enabled", GeminiKey: "AIza-1" },
+	});
+	dsPanel.go("模型");
+	dsPanel.type(dsPanel.input("对话模型", "模型"), "deepseek-v4-pro");
+	dsPanel.button("保存").click();
+	await dsPanel.settle();
+	assert.equal(readSettings().DeepSeekModel, "deepseek-v4-pro");
+	assert.equal(readSettings().ThinkingLevel, undefined, "未改动 ThinkingLevel，仍保持模块参数的 enabled");
+	dsPanel.choose(dsPanel.select("对话模型", "服务商"), "gemini");
+	dsPanel.button("保存").click();
+	await dsPanel.settle();
+	assert.equal(readSettings().ThinkingLevel, "", "切离 DeepSeek 后自动清空残留的 enabled");
+});
+
+test("上游同步加固：完整历史带照片追问在 SaveSessionImages=0 时放弃恢复旧 image_ref；SaveSessionImages=1 仅原图一致才补回", async t => {
+	const photoA = { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUFBQQ==" } };
+	const photoB = { type: "image_url", image_url: { url: "data:image/jpeg;base64,QkJCQg==" } };
+	const genImg = fakePng(512, 512, 1200);
+	const genB64 = Buffer.from(genImg).toString("base64");
+	let calls = 0;
+	const up = await startFakeProvider({
+		chat: () => ({
+			body: {
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: null,
+							tool_calls: [
+								{
+									id: `c_${++calls}`,
+									type: "function",
+									function: { name: "generate_image", arguments: JSON.stringify({ prompt: "edit style", caption: "已重绘", use_input_images: true }) },
+								},
+							],
+						},
+					},
+				],
+			},
+		}),
+		other: () => ({
+			body: { candidates: [{ content: { role: "model", parts: [{ inlineData: { mimeType: "image/png", data: genB64 } }] }, finishReason: "STOP" }] },
+		}),
+	});
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	fresh();
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+	const baseArgs = { Provider: "relay", RelayURL: `${up.url}/v1`, RelayModel: "m", RelayKey: "k", ImageProvider: "gemini", GeminiKey: "AIza-photo" };
+	const fullPhotoHistory = photo =>
+		JSON.stringify({
+			input: [
+				{ type: "message", message: { role: "user", content: [photo, { type: "text", text: "转成油画" }] } },
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "已重绘" }] } },
+				{ type: "message", message: { role: "user", content: [{ type: "text", text: "背景改暗一点" }] } },
+			],
+		});
+
+	// 1. SaveSessionImages=0：本地只剩 IMAGE_GONE 占位，替换照片 B（或即使传原图 A）均放弃恢复旧 image_ref，绘图接口收到的应是请求体里的照片而非旧生成图
+	const args0 = { ...baseArgs, SaveSessionImages: "0" };
+	surge.done.length = 0;
+	setInput({ body: siriBody([photoA, { type: "text", text: "转成油画" }]), argument: argString(args0) });
+	await runRequest();
+	const sid0 = parseFrames(surge.done[0].response.body).find(f => f.event === "session.created").data["session.created"].id;
+	surge.done.length = 0;
+	setInput({ url: `https://${SIRI_HOST}/v1/sessions/${sid0}/responses`, body: fullPhotoHistory(photoB), argument: argString(args0) });
+	await runRequest();
+	const draw0 = up.requests.filter(r => r.url.includes(":generateContent")).at(-1);
+	assert.equal(draw0.body.contents[0].parts[0].inlineData.data, "QkJCQg==", "SaveSessionImages=0 换照片 B 时绝不误补旧生成图");
+
+	// 2. SaveSessionImages=1：原图一致（photoA）时补回旧生成图 image_ref；换照片 B 时不误补旧生成图
+	const args1 = { ...baseArgs, SaveSessionImages: "1" };
+	surge.done.length = 0;
+	setInput({ body: siriBody([photoA, { type: "text", text: "转成油画" }]), argument: argString(args1) });
+	await runRequest();
+	const sid1 = parseFrames(surge.done[0].response.body).find(f => f.event === "session.created").data["session.created"].id;
+	surge.done.length = 0;
+	setInput({ url: `https://${SIRI_HOST}/v1/sessions/${sid1}/responses`, body: fullPhotoHistory(photoA), argument: argString(args1) });
+	await runRequest();
+	const draw1Same = up.requests.filter(r => r.url.includes(":generateContent")).at(-1);
+	assert.equal(draw1Same.body.contents[0].parts[0].inlineData.data, genB64, "SaveSessionImages=1 原图一致时补回旧生成图继续改图");
+
+	surge.done.length = 0;
+	setInput({ body: siriBody([photoA, { type: "text", text: "转成油画" }]), argument: argString(args1) });
+	await runRequest();
+	const sid2 = parseFrames(surge.done[0].response.body).find(f => f.event === "session.created").data["session.created"].id;
+	surge.done.length = 0;
+	setInput({ url: `https://${SIRI_HOST}/v1/sessions/${sid2}/responses`, body: fullPhotoHistory(photoB), argument: argString(args1) });
+	await runRequest();
+	const draw1Diff = up.requests.filter(r => r.url.includes(":generateContent")).at(-1);
+	assert.equal(draw1Diff.body.contents[0].parts[0].inlineData.data, "QkJCQg==", "SaveSessionImages=1 换照片 B 时不误补旧生成图");
+});

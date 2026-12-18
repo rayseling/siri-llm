@@ -131,7 +131,7 @@ test("创作提示词：和系统提示词一样（保留引号、换行，统�
 });
 
 test("接管项和联网搜索的开关：说「开」或「关」的各种写法都认，统一存成 1 / 0；乱写拒绝", () => {
-	for (const name of ["EnableChat", "EnableCompose", "EnableVision", "EnableAccount", "WebSearch", "GeminiWebSearch"]) {
+	for (const name of ["EnableChat", "EnableCompose", "EnableVision", "EnableAccount", "WebSearch"]) {
 		for (const on of ["1", "true", "ON", " yes ", "开", "打开", "开启", "启用"]) assert.deepEqual(check(name, on), { value: "1" }, `${name} ${on}`);
 		for (const off of ["0", "false", "Off", "no", "关", "关闭", "禁用"]) assert.deepEqual(check(name, off), { value: "0" }, `${name} ${off}`);
 		for (const bad of ["", "2", "maybe", "开关", "-1", "1.0"]) assert.match(check(name, bad).error, /开关只能填 1（打开）或 0（关闭）/, `${name} ${bad}`);
@@ -145,4 +145,17 @@ test("视觉智能提示词：和系统提示词一样（保留引号、换行�
 	assert.deepEqual(check("VisionPrompt", ""), { value: "" });
 	assert.match(check("VisionPrompt", "x".repeat(8001)).error, /视觉智能提示词太长了，最多 8000/);
 	assert.ok(!check("VisionPrompt", "x".repeat(8001)).error.includes("系统提示词"));
+});
+
+test("思考强度（对话与绘图）：允许留空、标准档位和自定义 ASCII 文本；空格、中文、换行和超长拒绝", () => {
+	for (const name of ["ThinkingLevel", "ImageThinkingLevel"]) {
+		assert.deepEqual(check(name, ""), { value: "" });
+		assert.deepEqual(check(name, " high "), { value: "high" });
+		assert.deepEqual(check(name, "between_tools"), { value: "between_tools" });
+		assert.deepEqual(check(name, "2048"), { value: "2048" });
+		assert.match(check(name, "high level").error, /只能填英文字母、数字、下划线或短横线/);
+		assert.match(check(name, "高思考").error, /只能填英文字母、数字、下划线或短横线/);
+		assert.match(check(name, "low\nhigh").error, /不能有换行或特殊字符/);
+		assert.match(check(name, "a".repeat(41)).error, /太长了，最多 40/);
+	}
 });

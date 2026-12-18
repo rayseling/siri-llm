@@ -18,6 +18,8 @@ export const PANEL_PATH = "/siri-llm/";
 
 /** 请求模型服务时带的 User-Agent（有些中转会拦截默认的 Surge UA） */
 export const USER_AGENT = "SiriLLM/1.0 (Surge)";
+/** 追问时带上的前文里，之前发过的照片不再保留，换成这句说明（放这里避免 session.mjs 反向拉入 siri.mjs） */
+export const IMAGE_GONE = "[图片：之前发送过一张图片，现在没有保留]";
 
 const escapeHost = host => host.replaceAll(".", String.raw`\.`);
 const escapePath = path => path.replaceAll("/", String.raw`\/`);

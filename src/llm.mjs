@@ -3,7 +3,7 @@ import { fetch, wait } from "./deps.mjs";
 import { headerOf } from "./headers.mjs";
 import { log } from "./log.mjs";
 import { describeNow } from "./now.mjs";
-import { DEFAULT_AZURE_VERSION, GEMINI_INTERACTIONS_URL, isGeminiURL } from "./urls.mjs";
+import { DEFAULT_AZURE_VERSION } from "./urls.mjs";
 
 export const ANTHROPIC_VERSION = "2023-06-01";
 /** Claude 必须带 max_tokens；用户没填时用这个值。Sonnet 5.5 默认会先思考，思考也占这份额度，太小会把回答挤没 */
@@ -32,7 +32,7 @@ export const toolsRejected = error => error instanceof UpstreamError && [400, 40
  * @param {unknown} error \u6355\u83b7\u5230\u7684\u9519\u8bef
  * @returns {boolean} \u662f\u4e0d\u662f\u56fe\u7247\u88ab\u62d2\u7edd\u4e86
  */
-export const imageRejected = error => error instanceof UpstreamError && [400, 415, 422].includes(error.status) && /image|vision|multimodal|multi-modal|input_image|\u56fe/i.test(error.message);
+export const imageRejected = error => error instanceof UpstreamError && [400, 415, 422].includes(error.status) && /image|vision|multimodal|multi-modal|input_image|inline_?data|\u56fe/i.test(error.message);
 
 /**
  * 网络请求失败时，把错误变成一句话（Surge 的 $httpClient 回调给的错误可能是字符串）。
@@ -42,7 +42,7 @@ export const imageRejected = error => error instanceof UpstreamError && [400, 41
 export const failureText = error => (typeof error === "string" ? error : (error?.message ?? String(error)));
 
 /** 连接被对方断开一类的瞬时错误（不含超时）：多半是复用了已经失效的空闲连接，重发一次就能通 */
-const DROPPED = /\bEOF\b|connection reset|broken pipe|socket hang up|stream closed|unexpected end/i;
+const DROPPED = /\bEOF\b|connection reset|broken pipe|socket hang up|socket closed|stream closed|unexpected end/i;
 /** 上游回 503 是模型太忙（Gemini 的「high demand」就是这样）：隔一会儿再发一次，多半就通了 */
 const BUSY_STATUS = 503;
 const BUSY_PAUSE_MS = 1000;
@@ -111,6 +111,7 @@ export function authHeaders(cfg) {
 		}
 		return headers;
 	}
+	if (cfg.format === "gemini") return cfg.key ? { "x-goog-api-key": cfg.key } : {};
 	if (cfg.format === "azure") return cfg.key ? { "api-key": cfg.key } : {};
 	return cfg.key ? { Authorization: `Bearer ${cfg.key}` } : {};
 }
@@ -138,14 +139,18 @@ export function mergeHeaders(base, extra) {
  */
 export const requestHeaders = (cfg, defaults = {}) => mergeHeaders({ ...defaults, Accept: "application/json", "User-Agent": cfg.userAgent || USER_AGENT, ...authHeaders(cfg) }, cfg.headers);
 
+/** 发给对话模型前去掉本地生成图引用（仅用于本地改图，不能作为 assistant 图片发给上游） */
+const modelParts = parts => parts.filter(part => part.type !== "image_ref");
+
 /**
  * 内部 parts → OpenAI content。没有图片时压成字符串，兼容最广的 OpenAI 兼容服务。
  * @param {object[]} parts 内部消息片段
  * @returns {string|object[]} 字符串或 content 数组
  */
 function openAIContent(parts) {
-	if (parts.every(p => p.type === "text")) return parts.map(p => p.text).join("\n");
-	return parts.map(p => (p.type === "text" ? { type: "text", text: p.text } : { type: "image_url", image_url: { url: `data:${p.mime};base64,${p.data}` } }));
+	const list = modelParts(parts);
+	if (list.every(p => p.type === "text")) return list.map(p => p.text).join("\n");
+	return list.map(p => (p.type === "text" ? { type: "text", text: p.text } : { type: "image_url", image_url: { url: `data:${p.mime};base64,${p.data}` } }));
 }
 
 /**
@@ -162,9 +167,18 @@ const anthropicBlock = part => (part.type === "text" ? { type: "text", text: par
  * @returns {object} input_text / output_text / input_image
  */
 const responsesPart = (role, part) => (part.type === "text" ? { type: role === "assistant" ? "output_text" : "input_text", text: part.text } : { type: "input_image", image_url: `data:${part.mime};base64,${part.data}` });
-const geminiInteractionPart = part => (part.type === "text" ? { type: "text", text: part.text } : { type: "image", data: part.data, mime_type: part.mime });
-const isGeminiSearch = (cfg, serverTools) => cfg.provider === "gemini" && cfg.format === "openai" && isGeminiURL(String(cfg.baseURL ?? "")) && Array.isArray(serverTools) && serverTools.some(t => t?.type === "google_search");
-const validSteps = steps => (Array.isArray(steps) ? steps.filter(s => s && typeof s === "object" && !Array.isArray(s) && s.type !== "user_input") : []);
+
+/** 内部 part → Gemini 原生 part（文字或 inlineData 图片） */
+const geminiPart = part => (part.type === "text" ? { text: part.text } : { inlineData: { mimeType: part.mime, data: part.data } });
+
+/** JSON Schema 转 Gemini 原生 functionDeclarations.parameters（type 转大写） */
+function geminiSchema(schema) {
+	if (!schema || typeof schema !== "object") return schema;
+	if (Array.isArray(schema)) return schema.map(geminiSchema);
+	return Object.fromEntries(Object.entries(schema).map(([key, value]) => [key, key === "type" && typeof value === "string" ? value.toUpperCase() : geminiSchema(value)]));
+}
+
+const geminiEndpoint = (baseURL, model) => `${apiRoot(baseURL).replace(/\/openai$/i, "")}/models/${encodeURIComponent(model.replace(/^models\//, ""))}:generateContent`;
 
 /**
  * Azure OpenAI 的接口地址：{资源地址}/openai/deployments/{部署名}{接口}?api-version=…
@@ -197,23 +211,6 @@ function setTools(body, tools, serverTools, shape) {
  * @returns {{url:string,headers:Record<string,string>,body:string}} 请求
  */
 export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens, tools, serverTools } = {}) {
-	if (isGeminiSearch(cfg, serverTools)) {
-		// 仅内置官方 Gemini 开启 Google 搜索时切到 Interactions API v1；store: false 仅关闭交互日志（搜索数据仍按 Google 条款留存 30 天）
-		const headers = requestHeaders({ ...cfg, key: "" }, { "Content-Type": "application/json", ...(cfg.key && { "x-goog-api-key": cfg.key }) });
-		const body = {
-			model: cfg.model.replace(/^models\//, ""),
-			store: false,
-			stream: false,
-			system_instruction: system,
-			input: messages.flatMap(m => {
-				const raw = m.role === "assistant" ? validSteps(m.geminiSteps) : [];
-				return raw.length > 0 ? raw : [{ type: m.role === "assistant" ? "model_output" : "user_input", content: m.parts.map(geminiInteractionPart) }];
-			}),
-		};
-		if (maxTokens) body.generation_config = { max_output_tokens: maxTokens };
-		setTools(body, tools, serverTools, t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters }));
-		return { url: GEMINI_INTERACTIONS_URL, headers, body: JSON.stringify({ ...body, ...cfg.body, store: false }) };
-	}
 	const headers = requestHeaders(cfg, { "Content-Type": "application/json" });
 	const finish = (url, body) => ({ url, headers, body: JSON.stringify({ ...body, ...cfg.body }) });
 	if (cfg.format === "anthropic") {
@@ -221,14 +218,27 @@ export function buildRequest(cfg, system, messages, { maxTokens = cfg.maxTokens,
 			model: cfg.model,
 			max_tokens: maxTokens || ANTHROPIC_DEFAULT_MAX_TOKENS,
 			system,
-			messages: messages.map(m => ({ role: m.role, content: m.parts.map(anthropicBlock) })),
+			messages: messages.map(m => ({ role: m.role, content: modelParts(m.parts).map(anthropicBlock) })),
 		};
 		setTools(body, tools, serverTools, t => ({ name: t.name, description: t.description, input_schema: t.parameters }));
 		return finish(endpoint(cfg.baseURL, "/messages"), body);
 	}
+	if (cfg.format === "gemini") {
+		const { generationConfig, ...restBody } = cfg.body ?? {};
+		const body = {
+			systemInstruction: { parts: [{ text: system }] },
+			contents: messages.map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: modelParts(m.parts).map(geminiPart) })),
+		};
+		if (maxTokens || generationConfig) body.generationConfig = { ...(maxTokens && { maxOutputTokens: maxTokens }), ...generationConfig };
+		const geminiTools = [];
+		if (tools?.length) geminiTools.push({ functionDeclarations: tools.map(t => ({ name: t.name, description: t.description, parameters: geminiSchema(t.parameters) })) });
+		if (serverTools?.length) geminiTools.push(...serverTools);
+		if (geminiTools.length > 0) body.tools = geminiTools;
+		return { url: geminiEndpoint(cfg.baseURL, cfg.model), headers, body: JSON.stringify({ ...body, ...restBody }) };
+	}
 	if (cfg.format === "responses") {
 		// store: false —— 不让服务商替你保存这次对话
-		const body = { model: cfg.model, stream: false, store: false, instructions: system, input: messages.map(m => ({ role: m.role, content: m.parts.map(part => responsesPart(m.role, part)) })) };
+		const body = { model: cfg.model, stream: false, store: false, instructions: system, input: messages.map(m => ({ role: m.role, content: modelParts(m.parts).map(part => responsesPart(m.role, part)) })) };
 		if (maxTokens) body.max_output_tokens = maxTokens;
 		setTools(body, tools, serverTools, t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters }));
 		return finish(endpoint(cfg.baseURL, "/responses"), body);
@@ -305,34 +315,6 @@ function extractResponses(json) {
 	};
 }
 
-function interactionError(json) {
-	if (Array.isArray(json.errors) && json.errors.length > 0) {
-		const text = json.errors
-			.map(item => (typeof item === "string" ? item : (item?.message ?? item?.code ?? JSON.stringify(item))))
-			.join("; ")
-			.replace(/\s+/g, " ")
-			.trim()
-			.slice(0, 200);
-		if (text) return text;
-	}
-	return json.status ? `状态 ${json.status}` : "未知错误";
-}
-
-function extractInteraction(json) {
-	const hasErrors = Array.isArray(json.errors) && json.errors.length > 0;
-	if (json.status === "failed" || json.status === "cancelled" || (hasErrors && !Array.isArray(json.steps))) throw new UpstreamError(`上游报错：${interactionError(json)}`);
-	const steps = Array.isArray(json.steps) ? json.steps : [];
-	const parts = steps.filter(step => step?.type === "model_output").flatMap(step => (typeof step.content === "string" ? [{ type: "text", text: step.content }] : Array.isArray(step.content) ? step.content : []));
-	const text = parts
-		.filter(part => part?.type === "text")
-		.map(part => part.text ?? "")
-		.join("");
-	const toolCalls = steps.filter(step => step?.type === "function_call").map(step => ({ name: step.name, arguments: toolArguments(step.arguments) }));
-	if (!text && toolCalls.length === 0 && hasErrors) throw new UpstreamError(`上游报错：${interactionError(json)}`);
-	const kept = validSteps(steps);
-	return { text, toolCalls, ...(kept.length > 0 && { steps: kept }) };
-}
-
 /** 最多保留多少条网址引用，免得一个响应事件太大 */
 export const MAX_CITATIONS = 20;
 
@@ -369,12 +351,6 @@ export function extractAnnotations(json, out = [], seen = new Set()) {
 	collectOutput(json?.output);
 	if (json?.type === "response.output_text.annotation.added") push(json.annotation);
 	if (json?.type === "response.completed") collectOutput(json.response?.output);
-	if (Array.isArray(json?.steps)) {
-		for (const step of json.steps) {
-			if (step?.type !== "model_output" || !Array.isArray(step.content)) continue;
-			for (const part of step.content) if (Array.isArray(part?.annotations)) for (const item of part.annotations) if (item?.type === "url_citation") push(item);
-		}
-	}
 	if (Array.isArray(json?.content)) {
 		for (const block of json.content) {
 			collect(block?.citations);
@@ -382,23 +358,48 @@ export function extractAnnotations(json, out = [], seen = new Set()) {
 		}
 	}
 	if (json?.type === "content_block_delta" && json.delta?.type === "citations_delta") push(json.delta.citation);
+	const chunks = json?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+	if (Array.isArray(chunks)) for (const chunk of chunks) if (chunk?.web) push({ url: chunk.web.uri, title: chunk.web.title });
 	collect(json?.citations);
 	return out;
 }
 
 /**
- * 从一个 JSON 对象里取出回答和工具调用（OpenAI / OpenAI Responses / Anthropic 三种格式，含流式分片）。
+ * 从 Gemini 原生 :generateContent 的返回里取出回答文本和函数调用（跳过 thought 思考片段）。
+ * @param {object} json 解析后的响应
+ * @returns {{text:string,toolCalls:{name:string,arguments:object}[]}} 回答文本与工具调用
+ */
+function extractGemini(json) {
+	const candidate = json.candidates?.[0];
+	const parts = candidate?.content?.parts ?? [];
+	const text = parts
+		.filter(part => !part.thought && typeof part.text === "string")
+		.map(part => part.text)
+		.join("");
+	const toolCalls = parts.filter(part => part.functionCall).map(part => ({ name: part.functionCall.name, arguments: toolArguments(part.functionCall.args) }));
+	if (!text && toolCalls.length === 0) {
+		const blocked = json.promptFeedback?.blockReason;
+		if (blocked) throw new UpstreamError(`上游拦截了这条请求（${blocked}）。`);
+		const reason = candidate?.finishReason;
+		if (reason && !["STOP", "MAX_TOKENS"].includes(reason)) throw new UpstreamError(`上游没有返回内容（${reason}）。`);
+	}
+	return { text, toolCalls };
+}
+
+/**
+ * 从一个 JSON 对象里取出回答和工具调用（OpenAI / OpenAI Responses / Anthropic / Gemini 四种格式，含流式分片）。
  * @param {object} json 解析后的响应
  * @returns {{text:string,toolCalls:{name:string,arguments:object}[]}} 回答文本与工具调用
  */
 function extractAnswer(json) {
 	if (json.type === "error" || json.error) throw new UpstreamError(`上游报错：${errorMessage(JSON.stringify(json))}`);
+	// Gemini 原生：candidates 数组（或 promptFeedback 拦截）
+	if (Array.isArray(json.candidates) || json.promptFeedback) return extractGemini(json);
 	// OpenAI Responses：整段返回的是 output 数组；流式分片的事件名都以 response. 开头，只有 output_text.delta 里有文字
 	if (json.type === "response.output_text.delta") return { text: String(json.delta ?? ""), toolCalls: [] };
 	if (json.type === "response.failed") throw new UpstreamError(`上游报错：${errorMessage(JSON.stringify(json.response?.error ?? json))}`);
 	if (Array.isArray(json.output)) return extractResponses(json);
 	if (typeof json.type === "string" && json.type.startsWith("response.")) return { text: "", toolCalls: [] };
-	if (json.object === "interaction" || (Array.isArray(json.steps) && !Array.isArray(json.choices) && !Array.isArray(json.output) && !Array.isArray(json.content))) return extractInteraction(json);
 	// Anthropic：content 是 block 数组；流式分片是 content_block_delta
 	if (json.type === "content_block_delta") return { text: json.delta?.type === "text_delta" ? json.delta.text : "", toolCalls: [] };
 	if (Array.isArray(json.content)) {

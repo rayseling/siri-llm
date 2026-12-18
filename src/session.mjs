@@ -1,7 +1,7 @@
 import { randomHex } from "./bytes.mjs";
+import { IMAGE_GONE } from "./constants.mjs";
 import { Storage } from "./deps.mjs";
 import { log } from "./log.mjs";
-import { IMAGE_GONE, stripImages } from "./siri.mjs";
 
 /** 追问的请求里只有新的一句话，前文要自己记：回答之后把对话存下来，追问时按会话号取回 */
 const KEY = "SiriLLMSessions";
@@ -14,8 +14,6 @@ export const KEEP_MS = 10 * 60 * 1000;
 export const KEEP_SESSIONS = 6;
 export const KEEP_MESSAGES = 24;
 export const KEEP_CHARS = 24_000;
-/** 单段对话保存的 Gemini 原始步骤序列化字符上限，防止思考签名与搜索结果撑爆本地存储 */
-export const KEEP_STEPS_CHARS = 200_000;
 /** 照片（base64）合计最多留几个字符：Surge 单个存储值最大 4MB，要给文字留足余量 */
 export const KEEP_PHOTO_CHARS = 2_400_000;
 
@@ -115,12 +113,33 @@ function writeOrClear(entries) {
 	}
 }
 
-/** 清理已过期或损坏的会话，返回活跃会话键值对列表 */
+/** 旧版 custom 曾写入废弃字段 geminiSteps，读写与清理时统一剥离迁移 */
+const hasLegacySteps = m => Boolean(m && typeof m === "object" && Object.hasOwn(m, "geminiSteps"));
+const dropLegacySteps = m => {
+	if (!hasLegacySteps(m)) return m;
+	const { geminiSteps: _, ...rest } = m;
+	return rest;
+};
+
+/** 清理已过期或损坏的会话，同时剥离旧版遗留的 geminiSteps 字段，返回活跃会话键值对列表 */
 function pruneLiveEntries(now, ttlMs) {
 	const raw = readSessions();
 	const all = Object.entries(raw);
-	const live = all.filter(([, entry]) => isLiveEntry(entry, now, ttlMs));
-	if (live.length !== all.length) {
+	let dirty = false;
+	const live = [];
+	for (const [id, entry] of all) {
+		if (!isLiveEntry(entry, now, ttlMs)) {
+			dirty = true;
+			continue;
+		}
+		if (entry.messages.some(hasLegacySteps)) {
+			dirty = true;
+			live.push([id, { ...entry, messages: entry.messages.map(dropLegacySteps) }]);
+		} else {
+			live.push([id, entry]);
+		}
+	}
+	if (dirty) {
 		try {
 			writeOrClear(live);
 		} catch (error) {
@@ -141,27 +160,15 @@ export function countSessions(nowOrOptions) {
 	return pruneLiveEntries(now, ttlMs).length;
 }
 
-/** 检查 geminiSteps 中是否意外携带图片数据（不原地修改步骤以免破坏签名，含图时整条剥离） */
-function hasStepImage(value) {
-	if (!value || typeof value !== "object") return false;
-	if (Array.isArray(value)) return value.some(hasStepImage);
-	if (value.type === "image" || value.inlineData || value.inline_data || value.image_url) return true;
-	const mime = value.mime_type ?? value.mimeType ?? value.mime;
-	if (typeof mime === "string" && /^image\//i.test(mime)) return true;
-	return Object.values(value).some(hasStepImage);
-}
+/** 剥离消息中的原始照片与旧版废弃的 geminiSteps 字段（保留生成图轻量引用 image_ref，供追问连续改图使用） */
+const stripAllImages = messages =>
+	messages.map(m => {
+		const clean = dropLegacySteps(m);
+		return { ...clean, parts: clean.parts.map(p => (p.type === "image" ? { type: "text", text: IMAGE_GONE } : p)) };
+	});
 
-const dropSteps = m => {
-	if (!m.geminiSteps) return m;
-	const { geminiSteps: _, ...rest } = m;
-	return rest;
-};
-
-/** 剥离消息中的照片及含图片数据的 geminiSteps（不破坏不含图片的步骤签名） */
-const stripAllImages = messages => stripImages(messages, IMAGE_GONE).map(m => (hasStepImage(m.geminiSteps) ? dropSteps(m) : m));
-
-/** 判断已保存的会话对象中是否仍包含图片数据（含 geminiSteps 内的图片数据） */
-const hasImages = sessions => Object.values(sessions).some(entry => Array.isArray(entry?.messages) && entry.messages.some(message => (Array.isArray(message?.parts) && message.parts.some(part => part?.type === "image")) || hasStepImage(message?.geminiSteps)));
+/** 判断已保存的会话对象中是否仍包含原始照片数据或旧版废弃的 geminiSteps 字段 */
+const hasImages = sessions => Object.values(sessions).some(entry => Array.isArray(entry?.messages) && entry.messages.some(message => (Array.isArray(message?.parts) && message.parts.some(part => part?.type === "image")) || hasLegacySteps(message)));
 
 /**
  * 将已保存会话中的照片全部替换为占位文字，并更新会话版本号阻止在途请求写入旧照片。
@@ -198,16 +205,11 @@ export function stripStoredSessionImages({ strict = false } = {}) {
 }
 
 const charsOf = messages => messages.reduce((sum, message) => sum + message.parts.reduce((count, part) => count + (part.text?.length ?? 0), 0), 0);
-const stepsSize = m => (Array.isArray(m.geminiSteps) ? JSON.stringify(m.geminiSteps).length : 0);
 
 /** 太长就从最早的开始丢，并保证开头是用户说的话 */
 function fit(messages) {
-	let kept = messages.slice(-KEEP_MESSAGES).map(m => (stepsSize(m) > KEEP_STEPS_CHARS ? dropSteps(m) : m));
-	let steps = kept.reduce((sum, m) => sum + stepsSize(m), 0);
-	while (kept.length && (kept[0].role !== "user" || charsOf(kept) > KEEP_CHARS || steps > KEEP_STEPS_CHARS)) {
-		steps -= stepsSize(kept[0]);
-		kept = kept.slice(1);
-	}
+	let kept = messages.slice(-KEEP_MESSAGES);
+	while (kept.length && (kept[0].role !== "user" || charsOf(kept) > KEEP_CHARS)) kept = kept.slice(1);
 	return kept;
 }
 
@@ -222,7 +224,7 @@ function thinPhotos(entries, room) {
 		room -= part.data.length;
 		return part;
 	};
-	const thinMessages = messages => messages.reduceRight((kept, message) => [{ ...(room === 0 && hasStepImage(message.geminiSteps) ? dropSteps(message) : message), parts: message.parts.map(thin) }, ...kept], []);
+	const thinMessages = messages => messages.reduceRight((kept, message) => [{ ...message, parts: message.parts.map(thin) }, ...kept], []);
 	return entries.reduceRight((kept, [id, entry]) => [[id, { ...entry, messages: thinMessages(entry.messages) }], ...kept], []);
 }
 
@@ -248,7 +250,7 @@ export function recallConversation(id, nowOrOptions) {
 	const found = live.find(([key]) => key === id)?.[1];
 	if (!found) return [];
 	if ((found.scope ?? "") !== scope) return [];
-	return saveImages ? found.messages : stripAllImages(found.messages);
+	return saveImages ? found.messages.map(dropLegacySteps) : stripAllImages(found.messages);
 }
 
 /**
@@ -271,9 +273,11 @@ export function rememberConversation(id, messages, nowOrOptions) {
 			if (!removed.ok) log.warn(`清理对话失败：${removed.reason}`);
 			return removed.ok;
 		}
-		const source = saveImages ? messages : stripAllImages(messages);
+		const source = saveImages ? messages.map(dropLegacySteps) : stripAllImages(messages);
 		const kept = fit(source);
-		const others = Object.entries(readSessions()).filter(([key, entry]) => key !== id && isLiveEntry(entry, now, ttlMs) && (!scope || entry.scope === scope));
+		const others = Object.entries(readSessions())
+			.filter(([key, entry]) => key !== id && isLiveEntry(entry, now, ttlMs) && (!scope || entry.scope === scope))
+			.map(([key, entry]) => (entry.messages.some(hasLegacySteps) ? [key, { ...entry, messages: entry.messages.map(dropLegacySteps) }] : [key, entry]));
 		if (kept.length) others.push([id, { t: now, ...(scope && { scope }), messages: kept }]);
 		const entries = others.slice(-KEEP_SESSIONS);
 		if (entries.length === 0) {
@@ -281,21 +285,14 @@ export function rememberConversation(id, messages, nowOrOptions) {
 			if (!removed.ok) log.warn(`清理对话失败：${removed.reason}`);
 			return removed.ok;
 		}
-		const trySave = list => {
-			try {
-				save(list);
-			} catch {
-				save(list.map(([k, v]) => [k, { ...v, messages: v.messages.map(dropSteps) }]));
-			}
-		};
 		if (saveImages) {
 			try {
 				save(thinPhotos(entries, KEEP_PHOTO_CHARS));
 			} catch {
-				// 带着照片存不进去：先丢照片，仍失败再丢 Gemini 原始步骤，至少保留文字前文
-				trySave(thinPhotos(entries, 0));
+				// 带着照片存不进去：去掉照片再存一次，至少保留文字前文
+				save(thinPhotos(entries, 0));
 			}
-		} else trySave(thinPhotos(entries, 0));
+		} else save(thinPhotos(entries, 0));
 		return true;
 	} catch (error) {
 		log.warn(`没能存下这段对话，追问时模型会看不到前文：${error?.message ?? error}`);

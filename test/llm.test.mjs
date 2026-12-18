@@ -6,7 +6,6 @@ import { IMAGE_TOOL } from "../src/image.mjs";
 import { MAX_CITATIONS, UpstreamError, buildRequest, callModel, endpoint, extractAnnotations, failureText, fetchWithRetry, notJsonError, parseResponse, toolsRejected } from "../src/llm.mjs";
 import { describeNow } from "../src/now.mjs";
 import { DEEPSEEK_WEB_TOOLS, GEMINI_WEB_TOOLS } from "../src/providers.mjs";
-import { GEMINI_INTERACTIONS_URL } from "../src/urls.mjs";
 import { reply, startUpstream, stubHttp } from "./helpers.mjs";
 
 const text = t => ({ role: "user", parts: [{ type: "text", text: t }] });
@@ -21,13 +20,13 @@ test("endpoint：补路径、去重复斜杠、已经是完整接口就原样用
 });
 
 test("buildRequest（OpenAI 格式）：地址、请求头、没有图片时用字符串、不带 max_tokens 和 tools", () => {
-	const cfg = resolveConfig({ GrokKey: "xai-1", GrokModel: "grok-x" });
-	const req = buildRequest(cfg, "系统", [text("你好"), { role: "assistant", parts: [{ type: "text", text: "嗨" }] }]);
-	assert.equal(req.url, "https://api.x.ai/v1/chat/completions");
-	assert.equal(req.headers.Authorization, "Bearer xai-1");
+	const cfg = relay({ RelayURL: "https://api.example.com/v1", RelayKey: "sk-1", RelayModel: "m-x" });
+	const req = buildRequest(cfg, "系统", [text("你好"), { role: "assistant", parts: [{ type: "text", text: "嗨" }, { type: "image_ref", id: "abc", mime: "image/png" }] }]);
+	assert.equal(req.url, "https://api.example.com/v1/chat/completions");
+	assert.equal(req.headers.Authorization, "Bearer sk-1");
 	assert.equal(req.headers["Content-Type"], "application/json");
 	assert.deepEqual(JSON.parse(req.body), {
-		model: "grok-x",
+		model: "m-x",
 		stream: false,
 		messages: [
 			{ role: "system", content: "系统" },
@@ -37,21 +36,49 @@ test("buildRequest（OpenAI 格式）：地址、请求头、没有图片时用�
 	});
 });
 
-test("buildRequest（OpenAI 格式）：有图片时用 content 数组；max tokens 的字段名因服务商而异", () => {
-	const grok = resolveConfig({ GrokKey: "k", MaxTokens: "300" });
-	const gpt = resolveConfig({ Provider: "openai", OpenAIKey: "k", MaxTokens: "300" });
+test("buildRequest（OpenAI / Responses / Gemini 格式）：有图片、回答长度字段与本地 image_ref 过滤", () => {
 	const deepseek = resolveConfig({ Provider: "deepseek", DeepSeekKey: "k", MaxTokens: "300" });
-	const messages = [{ role: "user", parts: [image, { type: "text", text: "这是什么" }] }];
+	const grok = resolveConfig({ GrokKey: "k", MaxTokens: "300" });
+	const openai = resolveConfig({ Provider: "openai", OpenAIKey: "k", MaxTokens: "300" });
+	const gemini = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-1", MaxTokens: "300" });
+	const messages = [
+		{ role: "user", parts: [image, { type: "text", text: "这是什么" }] },
+		{ role: "assistant", parts: [{ type: "text", text: "画好了" }, { type: "image_ref", id: "ref1", mime: "image/jpeg" }] },
+	];
 	const bodyOf = cfg => JSON.parse(buildRequest(cfg, "s", messages).body);
-	assert.deepEqual(bodyOf(grok).messages[1].content, [
+	assert.deepEqual(bodyOf(deepseek).messages[1].content, [
 		{ type: "image_url", image_url: { url: "data:image/jpeg;base64,QUJD" } },
 		{ type: "text", text: "这是什么" },
 	]);
+	assert.equal(bodyOf(deepseek).messages[2].content, "画好了", "image_ref 不发给上游");
 	assert.equal(bodyOf(deepseek).max_tokens, 300);
-	for (const cfg of [grok, gpt]) {
-		assert.equal(bodyOf(cfg).max_completion_tokens, 300, cfg.provider);
-		assert.ok(!("max_tokens" in bodyOf(cfg)), cfg.provider);
+
+	for (const cfg of [grok, openai]) {
+		const body = bodyOf(cfg);
+		assert.equal(body.max_output_tokens, 300, cfg.provider);
+		assert.deepEqual(body.input[1].content, [{ type: "output_text", text: "画好了" }], cfg.provider);
 	}
+	assert.deepEqual(bodyOf(grok).reasoning, { effort: "low" });
+	assert.deepEqual(bodyOf(openai).reasoning, { effort: "low" });
+
+	const gemReq = buildRequest(gemini, "系统", messages);
+	assert.equal(gemReq.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent");
+	assert.equal(gemReq.headers["x-goog-api-key"], "AIza-1");
+	assert.ok(!("Authorization" in gemReq.headers));
+	assert.deepEqual(JSON.parse(gemReq.body), {
+		systemInstruction: { parts: [{ text: "系统" }] },
+		contents: [
+			{ role: "user", parts: [{ inlineData: { mimeType: "image/jpeg", data: "QUJD" } }, { text: "这是什么" }] },
+			{ role: "model", parts: [{ text: "画好了" }] },
+		],
+		generationConfig: { maxOutputTokens: 300 },
+	});
+	// Gemini 4（如 gemini-4-neon）自带 thinkingConfig 时，与 maxOutputTokens 合并而非互相覆盖
+	const gemNeon = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-1", GeminiModel: "gemini-4-neon", MaxTokens: "300" });
+	assert.deepEqual(JSON.parse(buildRequest(gemNeon, "系统", messages).body).generationConfig, {
+		maxOutputTokens: 300,
+		thinkingConfig: { thinkingLevel: "LOW" },
+	});
 });
 
 test("buildRequest：中转可以不带密钥（不发 Authorization）", () => {
@@ -81,12 +108,55 @@ test("buildRequest：Claude 格式的中转两种认证头都带", () => {
 	assert.equal(req.headers.Authorization, "Bearer k-1");
 });
 
-test("buildRequest：工具按各家的格式带上（OpenAI 的 function，Claude 的 input_schema）", () => {
-	const openai = JSON.parse(buildRequest(resolveConfig({ GrokKey: "k" }), "s", [text("画只猫")], { tools: [IMAGE_TOOL] }).body);
-	assert.deepEqual(openai.tools, [{ type: "function", function: { name: "generate_image", description: IMAGE_TOOL.description, parameters: IMAGE_TOOL.parameters } }]);
+test("buildRequest：工具按各家的格式带上（OpenAI Chat / Responses / Claude / Gemini 原生）", () => {
+	const chat = JSON.parse(buildRequest(relay({ RelayURL: "https://a.com/v1" }), "s", [text("画只猫")], { tools: [IMAGE_TOOL] }).body);
+	assert.deepEqual(chat.tools, [{ type: "function", function: { name: "generate_image", description: IMAGE_TOOL.description, parameters: IMAGE_TOOL.parameters } }]);
+	const responses = JSON.parse(buildRequest(resolveConfig({ GrokKey: "k" }), "s", [text("画只猫")], { tools: [IMAGE_TOOL], serverTools: [{ type: "web_search" }] }).body);
+	assert.deepEqual(responses.tools, [{ type: "function", name: "generate_image", description: IMAGE_TOOL.description, parameters: IMAGE_TOOL.parameters }, { type: "web_search" }]);
 	const claude = JSON.parse(buildRequest(resolveConfig({ Provider: "claude", ClaudeKey: "k" }), "s", [text("画只猫")], { tools: [IMAGE_TOOL] }).body);
 	assert.deepEqual(claude.tools, [{ name: "generate_image", description: IMAGE_TOOL.description, input_schema: IMAGE_TOOL.parameters }]);
+	const geminiDraw = JSON.parse(buildRequest(resolveConfig({ Provider: "gemini", GeminiKey: "k" }), "s", [text("画只猫")], { tools: [IMAGE_TOOL] }).body);
+	assert.equal(geminiDraw.tools[0].functionDeclarations[0].parameters.type, "OBJECT");
+	assert.equal(geminiDraw.tools[0].functionDeclarations[0].parameters.properties.use_input_images.type, "BOOLEAN");
+	const geminiSearch = JSON.parse(buildRequest(resolveConfig({ Provider: "gemini", GeminiKey: "k" }), "s", [text("今天新闻")], { serverTools: [{ google_search: {} }] }).body);
+	assert.deepEqual(geminiSearch.tools, [{ google_search: {} }]);
 	assert.ok(!("tools" in JSON.parse(buildRequest(resolveConfig({ GrokKey: "k" }), "s", [text("x")], { tools: [] }).body)), "空的工具列表不发");
+});
+
+test("parseResponse：Gemini 原生返回跳过 thought、提取函数调用与 groundingChunks 来源卡片，拦截时报错", () => {
+	const ok = parseResponse(
+		200,
+		JSON.stringify({
+			candidates: [
+				{
+					content: {
+						parts: [
+							{ text: "先思考一下", thought: true },
+							{ text: "今天天气晴朗。" },
+						],
+					},
+					finishReason: "STOP",
+					groundingMetadata: {
+						groundingChunks: [
+							{ web: { uri: "https://weather.example/today", title: "今日天气" } },
+							{ web: { uri: "https://weather.example/today", title: "重复去重" } },
+						],
+					},
+				},
+			],
+		}),
+	);
+	assert.deepEqual(ok, {
+		text: "今天天气晴朗。",
+		toolCalls: [],
+		annotations: [{ type: "url_citation", url_citation: { index: 0, title: "今日天气", url: "https://weather.example/today" } }],
+	});
+
+	const fn = parseResponse(200, JSON.stringify({ candidates: [{ content: { parts: [{ functionCall: { name: "generate_image", args: { prompt: "a cat", caption: "猫" } } }] } }] }));
+	assert.deepEqual(fn.toolCalls, [{ name: "generate_image", arguments: { prompt: "a cat", caption: "猫" } }]);
+
+	assert.throws(() => parseResponse(200, JSON.stringify({ promptFeedback: { blockReason: "SAFETY" } })), /上游拦截了这条请求（SAFETY）/);
+	assert.throws(() => parseResponse(200, JSON.stringify({ candidates: [{ finishReason: "SAFETY" }] })), /上游没有返回内容（SAFETY）/);
 });
 
 test("parseResponse：OpenAI 的各种返回形态", () => {
@@ -256,7 +326,7 @@ const POST = { url: "https://example.com/x", method: "POST", timeout: 30 };
 test("fetchWithRetry：连接被对方断开（各种说法）就重发一次，重发的请求和原来的一样，不加 Connection 头", async t => {
 	let failure = "";
 	const seen = stubHttp(t, "post", (_, callback, count) => (count === 1 ? callback(failure) : callback(null, GOOD, "{}")));
-	for (const text of ["Read stream EOF", "read tcp 10.0.0.2:443: connection reset by peer", "Connection reset", "write: broken pipe", "socket hang up", "stream closed", "Unexpected end of stream"]) {
+	for (const text of ["Read stream EOF", "read tcp 10.0.0.2:443: connection reset by peer", "Connection reset", "write: broken pipe", "socket hang up", 'Error Domain=LNGCDAsyncSocketErrorDomain Code=7 "Socket closed by remote peer"', "stream closed", "Unexpected end of stream"]) {
 		failure = text;
 		seen.length = 0;
 		const response = await fetchWithRetry({ ...POST, body: "b" });
@@ -459,137 +529,4 @@ test("extractAnnotations / parseResponse：各家格式的网址引用统一成 
 
 	assert.deepEqual(parseResponse(200, JSON.stringify({ choices: [{ message: { content: "没有引用" } }] })), { text: "没有引用", toolCalls: [] });
 	assert.throws(() => parseResponse(200, `\n${JSON.stringify({ error: { message: "midstream failed" } })}`), /上游报错：midstream failed/);
-});
-
-test("buildRequest（Gemini 原生联网）：仅内置官方 Gemini 带 google_search 时切 Interactions API v1，强制 store:false 并用 x-goog-api-key", () => {
-	const cfg = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-test", GeminiModel: "models/gemini-3.5-flash-lite", GeminiWebSearch: "1", MaxTokens: "512" });
-	const req = buildRequest(cfg, "系统提示", [{ role: "user", parts: [{ type: "text", text: "看图" }, image] }, { role: "assistant", parts: [{ type: "text", text: "是一张图" }] }, text("今天新闻")], { serverTools: cfg.serverTools });
-	assert.equal(req.url, GEMINI_INTERACTIONS_URL);
-	assert.equal(req.headers["x-goog-api-key"], "AIza-test");
-	assert.equal("Authorization" in req.headers, false);
-	assert.deepEqual(JSON.parse(req.body), {
-		model: "gemini-3.5-flash-lite",
-		store: false,
-		stream: false,
-		system_instruction: "系统提示",
-		input: [
-			{ type: "user_input", content: [{ type: "text", text: "看图" }, { type: "image", data: "QUJD", mime_type: "image/jpeg" }] },
-			{ type: "model_output", content: [{ type: "text", text: "是一张图" }] },
-			{ type: "user_input", content: [{ type: "text", text: "今天新闻" }] },
-		],
-		generation_config: { max_output_tokens: 512 },
-		tools: GEMINI_WEB_TOOLS,
-	});
-
-	// 即使 cfg.body 试图设 store: true，也强制保持 store: false
-	const forced = buildRequest({ ...cfg, body: { store: true } }, "s", [text("hi")], { serverTools: GEMINI_WEB_TOOLS });
-	assert.equal(JSON.parse(forced.body).store, false);
-
-	// 没传 serverTools 时保持 OpenAI 兼容端点和 Bearer 认证
-	const plain = buildRequest(cfg, "s", [text("hi")]);
-	assert.equal(plain.url, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
-	assert.equal(plain.headers.Authorization, "Bearer AIza-test");
-	assert.equal("x-goog-api-key" in plain.headers, false);
-
-	// 空密钥不带 x-goog-api-key
-	const noKey = buildRequest({ ...cfg, key: "" }, "s", [text("hi")], { serverTools: GEMINI_WEB_TOOLS });
-	assert.equal("x-goog-api-key" in noKey.headers, false);
-
-	// 追问消息携带 geminiSteps 时原样展开回传（含 thought / signature / 搜索步骤），过滤非对象与 user_input；回落 OpenAI 时仍只读 parts
-	const rawSteps = [
-		{ type: "thought", signature: "sig-1", summary: [{ type: "text", text: "思" }] },
-		{ type: "google_search_call", call_id: "c1", arguments: { queries: ["q"] } },
-		{ type: "google_search_result", call_id: "c1", signature: "sig-r", result: [{ search_suggestions: "<div/>" }] },
-		{ type: "model_output", content: [{ type: "text", text: "答" }] },
-	];
-	const withSteps = [{ role: "user", parts: [{ type: "text", text: "问1" }] }, { role: "assistant", parts: [{ type: "text", text: "答" }], geminiSteps: [...rawSteps, { type: "user_input", content: "伪造" }, null] }, text("问2")];
-	const nextReq = buildRequest(cfg, "s", withSteps, { serverTools: GEMINI_WEB_TOOLS });
-	assert.deepEqual(JSON.parse(nextReq.body).input, [{ type: "user_input", content: [{ type: "text", text: "问1" }] }, ...rawSteps, { type: "user_input", content: [{ type: "text", text: "问2" }] }]);
-	const openaiFallback = buildRequest(cfg, "s", withSteps);
-	assert.deepEqual(JSON.parse(openaiFallback.body).messages.slice(1), [{ role: "user", content: "问1" }, { role: "assistant", content: "答" }, { role: "user", content: "问2" }]);
-
-	// 非官方 baseURL、http 或 relay 不切换到 Interactions API，也不发送 x-goog-api-key
-	for (const bad of [
-		{ ...cfg, baseURL: "https://evil.example/v1" },
-		{ ...cfg, baseURL: "http://generativelanguage.googleapis.com/v1beta/openai" },
-		relay({ RelayURL: "https://generativelanguage.googleapis.com/v1beta/openai", RelayModel: "gemini-3.5-flash-lite" }),
-	]) {
-		const out = buildRequest(bad, "s", [text("hi")], { serverTools: GEMINI_WEB_TOOLS });
-		assert.notEqual(out.url, GEMINI_INTERACTIONS_URL, bad.baseURL);
-		assert.equal("x-goog-api-key" in out.headers, false, bad.baseURL);
-	}
-});
-
-test("parseResponse / toolsRejected（Gemini Interactions v1）：跳过思考与搜索步骤，只收 model_output 的 url_citation，正确处理失败与降级", () => {
-	const ok = parseResponse(
-		200,
-		JSON.stringify({
-			object: "interaction",
-			status: "completed",
-			steps: [
-				{ type: "thought", summary: [{ type: "text", text: "思考过程" }] },
-				{ type: "google_search_call", arguments: { queries: ["euro 2024"] } },
-				{ type: "google_search_result", content: [{ type: "text", text: "不应混入", annotations: [{ type: "url_citation", url: "https://ignored.example/x", title: "忽略" }] }] },
-				{
-					type: "model_output",
-					content: [
-						{
-							type: "text",
-							text: "第一段。",
-							annotations: [
-								{ type: "url_citation", url: "https://news.example/a", title: "News A" },
-								{ type: "url_citation", url: "https://news.example/a", title: "重复" },
-								{ type: "file_citation", document_uri: "https://file.example/f", url: "https://file.example/f" },
-								{ type: "place_citation", url: "https://maps.example/p", name: "地点" },
-								{ type: "url_citation", url: "javascript:alert(1)", title: "坏链" },
-							],
-						},
-						{ type: "text", text: "第二段。" },
-					],
-				},
-			],
-		}),
-	);
-	assert.deepEqual(ok, {
-		text: "第一段。第二段。",
-		toolCalls: [],
-		annotations: [{ type: "url_citation", url_citation: { index: 0, title: "News A", url: "https://news.example/a" } }],
-		steps: [
-			{ type: "thought", summary: [{ type: "text", text: "思考过程" }] },
-			{ type: "google_search_call", arguments: { queries: ["euro 2024"] } },
-			{ type: "google_search_result", content: [{ type: "text", text: "不应混入", annotations: [{ type: "url_citation", url: "https://ignored.example/x", title: "忽略" }] }] },
-			{
-				type: "model_output",
-				content: [
-					{
-						type: "text",
-						text: "第一段。",
-						annotations: [
-							{ type: "url_citation", url: "https://news.example/a", title: "News A" },
-							{ type: "url_citation", url: "https://news.example/a", title: "重复" },
-							{ type: "file_citation", document_uri: "https://file.example/f", url: "https://file.example/f" },
-							{ type: "place_citation", url: "https://maps.example/p", name: "地点" },
-							{ type: "url_citation", url: "javascript:alert(1)", title: "坏链" },
-						],
-					},
-					{ type: "text", text: "第二段。" },
-				],
-			},
-		],
-	});
-
-	const call = parseResponse(200, JSON.stringify({ object: "interaction", status: "requires_action", steps: [{ type: "function_call", name: "generate_image", arguments: { prompt: "cat" } }] }));
-	assert.deepEqual(call, { text: "", toolCalls: [{ name: "generate_image", arguments: { prompt: "cat" } }], steps: [{ type: "function_call", name: "generate_image", arguments: { prompt: "cat" } }] });
-
-	assert.throws(() => parseResponse(200, JSON.stringify({ object: "interaction", status: "failed", errors: [{ code: "err", message: "blocked by policy" }], steps: [] })), /上游报错：blocked by policy/);
-	assert.throws(() => parseResponse(200, JSON.stringify({ object: "interaction", status: "cancelled", steps: [] })), /上游报错：状态 cancelled/);
-	assert.throws(() => parseResponse(200, JSON.stringify({ object: "interaction", status: "failed", errors: ["   "], steps: [] })), /上游报错：状态 failed/);
-
-	// OpenAI 响应附带无关 steps 字段时仍按 choices 解析
-	const openaiWithSteps = parseResponse(200, JSON.stringify({ choices: [{ message: { content: "保留正文" } }], steps: [] }));
-	assert.deepEqual(openaiWithSteps, { text: "保留正文", toolCalls: [] });
-
-	assert.equal(toolsRejected(new UpstreamError("上游返回 400：google_search is not supported", 400)), true);
-	assert.equal(toolsRejected(new UpstreamError("上游返回 400：Search grounding is disabled", 400)), true);
-	assert.equal(toolsRejected(new UpstreamError("上游返回 404：models/gemini-3-flash-preview is not found for API version v1", 404)), false);
 });

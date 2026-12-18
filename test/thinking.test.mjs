@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { resolveConfig, resolveImageConfig } from "../src/config.mjs";
+import { buildImageRequest } from "../src/image.mjs";
+import { buildRequest } from "../src/llm.mjs";
+import { THINKING_CATALOG, buildChatThinkingBody, buildImageThinkingExtra, extractModelThinking, findThinkingEntry } from "../src/thinking.mjs";
+
+test("THINKING_CATALOG：所有正则合法，按模型名返回官方依据对应的思考档位（兼容 models/ 和中转 vendor/ 前缀）", () => {
+	for (const entry of THINKING_CATALOG) assert.doesNotThrow(() => new RegExp(entry.match, "i"), entry.match);
+
+	const cases = [
+		["gemini-4-hydrogen", "chat", ["low", "medium", "high", "xhigh"]],
+		["models/gemini-4-neon", "chat", ["low", "medium", "high", "xhigh"]],
+		["google/gemini-3.5-flash-lite", "chat", ["minimal", "low", "medium", "high"]],
+		["gemini-3.8-flash", "chat", ["low", "medium", "high"]],
+		["gemini-3.6-flash", "chat", ["minimal", "low", "medium", "high"]],
+		["gemini-3.1-pro-preview", "chat", ["low", "medium", "high"]],
+		["gemini-3-pro-preview", "chat", ["low", "high"]],
+		["gemini-4-carbon", "chat", ["low", "medium", "high"]],
+		["gemini-nano-banana-3", "image", ["minimal", "medium", "high"]],
+		["gemini-3.1-flash-image-preview", "image", ["minimal", "high"]],
+		["gemini-3.1-flash-lite-image", "image", ["minimal", "high"]],
+		["gpt-6-luna", "chat", ["none", "minimal", "low", "medium", "high", "xhigh", "max"]],
+		["openai/gpt-6.2-sol", "chat", ["low", "medium", "high", "xhigh", "max"]],
+		["gpt-5.4-pro", "chat", ["medium", "high", "xhigh"]],
+		["gpt-5.4", "chat", ["none", "low", "medium", "high", "xhigh"]],
+		["gpt-5.1", "chat", ["none", "low", "medium", "high"]],
+		["gpt-5-mini", "chat", ["minimal", "low", "medium", "high"]],
+		["o4-mini", "chat", ["low", "medium", "high"]],
+		["grok-4.7", "chat", ["low", "medium", "high", "xhigh"]],
+		["grok-4.5", "chat", ["low", "medium", "high"]],
+		["grok-4.3", "chat", ["none", "low", "medium"]],
+		["claude-opus-5-5", "chat", ["low", "medium", "high", "xhigh", "max"]],
+		["claude-sonnet-5-5", "chat", ["between_tools", "low", "medium", "high", "xhigh", "max"]],
+		["claude-opus-4-6", "chat", ["off", "low", "medium", "high", "max"]],
+		["deepseek-flash", "chat", ["none", "low", "high", "max"]],
+	];
+	for (const [model, scope, expected] of cases) assert.deepEqual(findThinkingEntry(model, scope)?.levels, expected, `${model} (${scope})`);
+
+	assert.equal(findThinkingEntry("gemini-3-pro-image-preview", "image")?.fixed, "high");
+	assert.equal(findThinkingEntry("gemini-3-flash-preview", "chat")?.default, "high");
+	assert.equal(findThinkingEntry("gpt-6-luna", "chat")?.preset, "low");
+	assert.equal(findThinkingEntry("gpt-image-2.6-flare", "image")?.unsupported, true);
+	assert.equal(findThinkingEntry("grok-imagine-image-2.0", "image")?.unsupported, true);
+	assert.equal(findThinkingEntry("my-unknown-model", "chat"), null, "未知模型不命中表，留给前端手填");
+	assert.equal(findThinkingEntry("my-unknown-img", "image"), null);
+});
+
+test("extractModelThinking：解析 Claude capabilities.effort/thinking 和 Gemini thinking 布尔值", () => {
+	assert.deepEqual(
+		extractModelThinking({
+			id: "claude-opus-5-5",
+			capabilities: {
+				thinking: { supported: true, types: { disabled: { supported: false }, between_tools: { supported: false } } },
+				effort: { supported: true, low: { supported: true }, medium: { supported: true }, high: { supported: true }, xhigh: { supported: true }, max: { supported: true } },
+			},
+		}),
+		{ levels: ["low", "medium", "high", "xhigh", "max"] },
+	);
+	assert.deepEqual(
+		extractModelThinking({
+			id: "claude-sonnet-5-5",
+			capabilities: {
+				thinking: { supported: true, types: { disabled: { supported: false }, between_tools: { supported: true } } },
+				effort: { supported: true, low: { supported: true }, high: { supported: true } },
+			},
+		}),
+		{ levels: ["between_tools", "low", "high"] },
+	);
+	assert.deepEqual(
+		extractModelThinking({
+			id: "claude-legacy",
+			capabilities: { thinking: { supported: false }, effort: { supported: false } },
+		}),
+		{ thinking: false },
+	);
+	assert.deepEqual(extractModelThinking({ name: "models/gemini-4-hydrogen", thinking: true }), { thinking: true });
+	assert.deepEqual(extractModelThinking({ name: "models/gemini-2.0-flash", thinking: false }), { thinking: false });
+	assert.equal(extractModelThinking({ id: "gpt-6-luna", object: "model" }), null);
+});
+
+test("buildChatThinkingBody / resolveConfig：各协议正确映射思考强度；手填自定义值也能透传", () => {
+	const gemCfg = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-1", GeminiModel: "gemini-4-hydrogen", ThinkingLevel: "xhigh" });
+	assert.deepEqual(JSON.parse(buildRequest(gemCfg, "sys", [{ role: "user", parts: [{ type: "text", text: "hi" }] }]).body).generationConfig, { thinkingConfig: { thinkingLevel: "XHIGH" } });
+	assert.deepEqual(buildChatThinkingBody({ provider: "gemini", format: "gemini" }, "2048"), { generationConfig: { thinkingConfig: { thinkingBudget: 2048 } } });
+	assert.deepEqual(buildChatThinkingBody({ provider: "gemini", format: "gemini" }, "off"), { generationConfig: { thinkingConfig: { thinkingBudget: 0 } } });
+
+	const grokCfg = resolveConfig({ Provider: "grok", GrokKey: "xai-1", GrokModel: "grok-4.7", ThinkingLevel: "xhigh" });
+	assert.deepEqual(JSON.parse(buildRequest(grokCfg, "sys", [{ role: "user", parts: [{ type: "text", text: "hi" }] }]).body).reasoning, { effort: "xhigh" });
+	const gptCfg = resolveConfig({ Provider: "openai", OpenAIKey: "sk-o", ThinkingLevel: "high" });
+	assert.deepEqual(JSON.parse(buildRequest(gptCfg, "sys", [{ role: "user", parts: [{ type: "text", text: "hi" }] }]).body).reasoning, { effort: "high" }, "思考强度盖过 luna 的默认");
+
+	const claudeCfg = resolveConfig({ Provider: "claude", ClaudeKey: "sk-ant-1", ClaudeModel: "claude-sonnet-5-5", ThinkingLevel: "between_tools" });
+	assert.deepEqual(JSON.parse(buildRequest(claudeCfg, "sys", [{ role: "user", parts: [{ type: "text", text: "hi" }] }]).body).thinking, { type: "between_tools" });
+	assert.deepEqual(buildChatThinkingBody({ provider: "claude", format: "anthropic" }, "low"), { output_config: { effort: "low" } });
+
+	const dsCfg = resolveConfig({ Provider: "deepseek", DeepSeekKey: "sk-ds-1", ThinkingLevel: "max" });
+	const dsBody = JSON.parse(buildRequest(dsCfg, "sys", [{ role: "user", parts: [{ type: "text", text: "hi" }] }]).body);
+	assert.deepEqual([dsBody.thinking, dsBody.reasoning_effort], [{ type: "enabled" }, "max"]);
+
+	const relayCfg = resolveConfig({ Provider: "relay", RelayURL: "https://r.test/v1", RelayModel: "custom-thinker", ThinkingLevel: "ultra" });
+	assert.equal(JSON.parse(buildRequest(relayCfg, "sys", [{ role: "user", parts: [{ type: "text", text: "hi" }] }]).body).reasoning_effort, "ultra");
+});
+
+test("buildImageThinkingExtra / resolveImageConfig：Gemini 绘图显式覆盖思考强度；gemini-3-pro-image 不自动强塞 MINIMAL", () => {
+	const autoNano = resolveImageConfig({ ImageProvider: "gemini", GeminiKey: "AIza-1", ImageModel: "gemini-nano-banana-3" });
+	assert.deepEqual(autoNano.extra, { thinkingConfig: { thinkingLevel: "MINIMAL" } });
+	assert.deepEqual(autoNano.optionalExtra, ["thinkingConfig"]);
+
+	const explicitNano = resolveImageConfig({ ImageProvider: "gemini", GeminiKey: "AIza-1", ImageModel: "gemini-nano-banana-3", ImageThinkingLevel: "high" });
+	assert.deepEqual(JSON.parse(buildImageRequest(explicitNano, "a cat").body).generationConfig, { responseModalities: ["IMAGE"], thinkingConfig: { thinkingLevel: "HIGH" } });
+	assert.equal(explicitNano.optionalExtra, undefined, "用户显式设置的思考强度不标为可悄悄去掉的 optionalExtra");
+
+	const proImg = resolveImageConfig({ ImageProvider: "gemini", GeminiKey: "AIza-1", ImageModel: "gemini-3-pro-image-preview" });
+	assert.deepEqual(proImg.extra, {}, "gemini-3-pro-image 官方固定 high，自动策略不强加 MINIMAL");
+
+	assert.deepEqual(buildImageThinkingExtra("https://relay.test/v1", "medium"), { reasoning_effort: "medium" });
+});
+
+test("跨模型思考强度过滤：不支持或固定档位的绘图/对话模型以及不在档位表内的残留值会被忽略并回落自动策略", () => {
+	// Gemini 绘图设 high 后切到 OpenAI / Grok 绘图：绝不发送 reasoning_effort
+	const openaiImg = resolveImageConfig({ ImageProvider: "openai", OpenAIKey: "sk-o", ImageThinkingLevel: "high" });
+	assert.deepEqual(openaiImg.extra, { output_format: "jpeg" });
+	assert.equal(JSON.parse(buildImageRequest(openaiImg, "a dog").body).reasoning_effort, undefined);
+
+	const grokImg = resolveImageConfig({ ImageProvider: "grok", GrokKey: "xai-1", ImageThinkingLevel: "high" });
+	assert.deepEqual(grokImg.extra, {});
+	assert.equal(JSON.parse(buildImageRequest(grokImg, "a dog").body).reasoning_effort, undefined);
+
+	// 固定 high 的 gemini-3-pro-image 忽略用户残留的 minimal
+	const proImg = resolveImageConfig({ ImageProvider: "gemini", GeminiKey: "AIza-1", ImageModel: "gemini-3-pro-image-preview", ImageThinkingLevel: "minimal" });
+	assert.deepEqual(proImg.extra, {});
+
+	// gemini-3.1-flash-image 仅支持 minimal/high，残留 medium 回落自动 minimal
+	const flashImg = resolveImageConfig({ ImageProvider: "gemini", GeminiKey: "AIza-1", ImageModel: "gemini-3.1-flash-image", ImageThinkingLevel: "medium" });
+	assert.deepEqual(flashImg.extra, { thinkingConfig: { thinkingLevel: "MINIMAL" } });
+	assert.deepEqual(flashImg.optionalExtra, ["thinkingConfig"]);
+
+	// 对话模型跨协议/跨档位残留：Claude between_tools 切到 Gemini 4 或 OpenAI 时忽略并回落自动策略
+	const gemFromClaude = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-1", GeminiModel: "gemini-4-hydrogen", ThinkingLevel: "between_tools" });
+	assert.deepEqual(gemFromClaude.body, { generationConfig: { thinkingConfig: { thinkingLevel: "LOW" } } });
+
+	// gemini-4-hydrogen 不支持 minimal（会 400），忽略并回落 LOW
+	const gemMinimal = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-1", GeminiModel: "gemini-4-hydrogen", ThinkingLevel: "minimal" });
+	assert.deepEqual(gemMinimal.body, { generationConfig: { thinkingConfig: { thinkingLevel: "LOW" } } });
+
+	// gpt-6.2-sol 不支持 none（会 400），忽略残留 none
+	const gptSol = resolveConfig({ Provider: "openai", OpenAIKey: "sk-o", OpenAIModel: "gpt-6.2-sol", ThinkingLevel: "none" });
+	assert.equal(gptSol.body, undefined);
+
+	// 未知中转模型遇到非 anthropic 的 between_tools 也过滤掉
+	const relayBad = resolveConfig({ Provider: "relay", RelayURL: "https://r.test/v1", RelayModel: "custom-model", ThinkingLevel: "between_tools" });
+	assert.equal(relayBad.body, undefined);
+
+	// DeepSeek 显式设置 ThinkingLevel="enabled" 不被目录校验误拦截
+	const dsEnabled = resolveConfig({ Provider: "deepseek", DeepSeekKey: "sk-ds-1", ThinkingLevel: "enabled" });
+	assert.deepEqual(dsEnabled.body, { thinking: { type: "enabled" } });
+	const dsProEnabled = resolveConfig({ Provider: "deepseek", DeepSeekKey: "sk-ds-1", DeepSeekModel: "deepseek-v4-pro", ThinkingLevel: "enabled" });
+	assert.deepEqual(dsProEnabled.body, { thinking: { type: "enabled" } });
+	// 非 DeepSeek 服务商仍过滤残留的 enabled
+	const gemFromDs = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-1", GeminiModel: "gemini-4-hydrogen", ThinkingLevel: "enabled" });
+	assert.deepEqual(gemFromDs.body, { generationConfig: { thinkingConfig: { thinkingLevel: "LOW" } } });
+});

@@ -1,9 +1,11 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { transform } from "esbuild";
 
 const ROOT = fileURLToPath(new URL(".", import.meta.url));
 const ARGUMENTS_PATH = resolve(ROOT, "src/arguments.mjs");
+const WEB_STYLE_PATH = resolve(ROOT, "src/web-style.mjs");
 const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 
 /** 运行时脚本仅使用 ARGUMENTS 的 name 和 value；desc / options 仅用于构建期生成各平台配置 */
@@ -15,6 +17,19 @@ const stripArgumentDocs = {
 			const { ARGUMENTS } = await import(new URL("./src/arguments.mjs", import.meta.url));
 			const minimal = ARGUMENTS.map(({ name, value }) => ({ name, value }));
 			return { contents: `export const ARGUMENTS = ${JSON.stringify(minimal)};\n`, loader: "js" };
+		});
+	},
+};
+
+/** 无损压缩设置面板内联 CSS，减小 SiriLLM.web.js 体积 */
+const minifyWebStyle = {
+	name: "minify-web-style",
+	setup(build) {
+		build.onLoad({ filter: /[/\\]src[/\\]web-style\.mjs$/ }, async args => {
+			if (resolve(args.path) !== WEB_STYLE_PATH) return null;
+			const { STYLE } = await import(new URL("./src/web-style.mjs", import.meta.url));
+			const { code } = await transform(STYLE, { loader: "css", minify: true });
+			return { contents: `export const STYLE = ${JSON.stringify(code.trim())};\n`, loader: "js" };
 		});
 	},
 };
@@ -44,5 +59,5 @@ export const bundleOptions = {
 	tsconfigRaw: { compilerOptions: { alwaysStrict: true } },
 	// 设置面板的「关于」里显示版本号（src/web-api.mjs 里读它）
 	define: { __SIRI_LLM_VERSION__: JSON.stringify(version) },
-	plugins: [stripArgumentDocs],
+	plugins: [stripArgumentDocs, minifyWebStyle],
 };

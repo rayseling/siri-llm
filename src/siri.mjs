@@ -1,4 +1,6 @@
 import { randomHex } from "./bytes.mjs";
+import { IMAGE_GONE } from "./constants.mjs";
+export { IMAGE_GONE };
 
 /**
  * Siri（千问协议）的请求解析与响应事件生成。格式依据 2026-11-05 的真实抓包样本（对话、看图、画图）。
@@ -15,8 +17,6 @@ export const SIRI_VISION_MODEL_ID = "qwenapp-apple-vqa-siri";
 
 /** 图片被剥掉时替换成的说明，系统提示里要求模型据此如实回答 */
 export const IMAGE_NOTICE = "[图片：当前模型不支持识图，看不到图片内容]";
-/** 追问时带上的前文里，之前发过的图片不再保留，换成这句说明 */
-export const IMAGE_GONE = "[图片：之前发送过一张图片，现在没有保留]";
 
 /**
  * 判断请求是哪一种。Siri 的对话和 iOS 写作工具里的「撰写」发到同一个地址，区别在于要求的返回格式：
