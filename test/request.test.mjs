@@ -8,7 +8,7 @@ import { IMAGE_HOST, IMAGE_PATH, SIRI_HOST } from "../src/constants.mjs";
 import { MAX_IMAGE_BYTES } from "../src/image.mjs";
 import { run } from "../src/main.mjs";
 import { run as serveImage } from "../src/serve-image.mjs";
-import { DEEPSEEK_WEB_TOOLS } from "../src/providers.mjs";
+import { DEEPSEEK_WEB_TOOLS, GEMINI_WEB_TOOLS } from "../src/providers.mjs";
 import { IMAGE_GONE, IMAGE_NOTICE, SIRI_VISION_MODEL_ID } from "../src/siri.mjs";
 import { DEFAULT_VISION_PROMPT, noVisionText } from "../src/vision.mjs";
 import { AGENTS, argString, composeBody, fakeJpeg, fakePng, joinDeltas, parseFrames, reply, siriBody, startFakeProvider, startUpstream, visionBody } from "./helpers.mjs";
@@ -1281,4 +1281,175 @@ test("联网搜索（Claude）和画图并存：管理员关了联网搜索（40
 		up.requests.map(req => toolNames(req.body)),
 		[["generate_image", "web_search_20250305"], ["generate_image"]],
 	);
+});
+
+// ---------- Gemini 原生联网搜索（Interactions API v1） ----------
+
+test("联网搜索（Gemini）：独立开关 GeminiWebSearch 控制；完整历史追问也能补回原始步骤；preview/latest 走普通对话；与画图互斥；写作与视觉不联网；被拒时退回 OpenAI 兼容接口", async t => {
+	const firstSteps = [
+		{ type: "thought", signature: "sig-thought-1", summary: [{ type: "text", text: "内部思考" }] },
+		{ type: "google_search_call", call_id: "call-1", arguments: { queries: ["今天有什么新闻"] } },
+		{ type: "google_search_result", call_id: "call-1", signature: "sig-res-1", result: [{ search_suggestions: "<div>chip</div>" }] },
+		{ type: "model_output", content: [{ type: "text", text: "Gemini 搜索结果。", annotations: [{ type: "url_citation", url: "https://example.org/gemini", title: "Example" }] }] },
+	];
+	const secondSteps = [
+		{ type: "thought", signature: "sig-thought-2", summary: [{ type: "text", text: "二轮思考" }] },
+		{ type: "model_output", content: [{ type: "text", text: "二轮补充。" }] },
+	];
+	let interactionCalls = 0;
+	const up = await startUpstream((req, res) => {
+		if (req.url === "/v1/interactions") {
+			if (req.body.model === "gemini-2.5-flash") return reply(res, { error: { code: 400, message: "google_search is not supported for this model" } }, 400);
+			interactionCalls++;
+			return reply(res, { object: "interaction", status: "completed", steps: interactionCalls === 1 ? firstSteps : secondSteps });
+		}
+		return reply(res, openaiReply("普通回答"));
+	});
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+	const args = { Provider: "gemini", GeminiKey: "AIza-req", ImageProvider: "gemini" };
+
+	// 只开全局 WebSearch=1（未开 GeminiWebSearch）：仍走 OpenAI 兼容接口，带 Bearer 和画图工具
+	const plain = await trigger({ args: { ...args, WebSearch: "1" } });
+	assert.equal(plain.json.content, "普通回答");
+	assert.equal(up.requests[0].url, "/v1beta/openai/chat/completions");
+	assert.equal(up.requests[0].headers.authorization, "Bearer AIza-req");
+	assert.deepEqual(up.requests[0].body.tools.map(tool => tool.function?.name), ["generate_image"]);
+
+	// 开启独立 GeminiWebSearch=1：走 /v1/interactions，x-goog-api-key，store: false，仅 google_search（不带画图工具）
+	const first = await trigger({ args: { ...args, GeminiWebSearch: "1" }, body: ask("今天有什么新闻") });
+	assert.equal(first.json.content, "Gemini 搜索结果。");
+	assert.deepEqual(citationsIn(first.frames), [{ index: 0, title: "Example", url: "https://example.org/gemini" }]);
+	assert.equal(up.requests[1].url, "/v1/interactions");
+	assert.equal(up.requests[1].headers["x-goog-api-key"], "AIza-req");
+	assert.equal(up.requests[1].headers.authorization, undefined);
+	assert.equal(up.requests[1].body.store, false);
+	assert.deepEqual(up.requests[1].body.tools, GEMINI_WEB_TOOLS);
+
+	// 追问（仅带新一句）：沿用 /v1/interactions 并原样回传上一轮模型生成的全部步骤
+	const second = await trigger({ args: { ...args, GeminiWebSearch: "1" }, url: FOLLOW_UP(created(first.frames)), body: followUp("展开说说", choiceOf(first.frames)) });
+	assert.equal(second.json.content, "二轮补充。");
+	assert.deepEqual(up.requests[2].body.input, [{ type: "user_input", content: [{ type: "text", text: "今天有什么新闻" }] }, ...firstSteps, { type: "user_input", content: [{ type: "text", text: "展开说说" }] }]);
+
+	// 追问（客户端携带完整对话历史）：不重复拼接正文，但自动对齐补回本地保存的 2 轮 geminiSteps，且写回后仍保留两轮签名
+	const fullHistoryBody = JSON.stringify({
+		input: [
+			{ type: "message", message: { role: "user", content: [{ type: "text", text: "今天有什么新闻" }] } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: JSON.stringify({ content: "Gemini 搜索结果。", suggestions: ["", "", ""], summary: "新闻" }) }] } },
+			{ type: "message", message: { role: "user", content: [{ type: "text", text: "展开说说" }] } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "二轮补充。" }] } },
+			{ type: "message", message: { role: "user", content: [{ type: "text", text: "还有吗" }] } },
+		],
+	});
+	const third = await trigger({ args: { ...args, GeminiWebSearch: "1" }, url: FOLLOW_UP(created(first.frames)), body: fullHistoryBody });
+	assert.equal(third.json.content, "二轮补充。");
+	assert.deepEqual(up.requests[3].body.input, [
+		{ type: "user_input", content: [{ type: "text", text: "今天有什么新闻" }] },
+		...firstSteps,
+		{ type: "user_input", content: [{ type: "text", text: "展开说说" }] },
+		...secondSteps,
+		{ type: "user_input", content: [{ type: "text", text: "还有吗" }] },
+	]);
+	const savedSession = JSON.parse(surge.store.get("SiriLLMSessions"))[created(first.frames)];
+	assert.deepEqual(savedSession.messages[1].geminiSteps, firstSteps, "完整历史追问写回后仍保留第一轮签名");
+	assert.deepEqual(savedSession.messages[3].geminiSteps, secondSteps, "完整历史追问写回后仍保留第二轮签名");
+
+	// 完整历史若被改写（内容不对齐），不误补旧签名
+	const alteredHistory = JSON.stringify({
+		input: [
+			{ type: "message", message: { role: "user", content: [{ type: "text", text: "今天有什么新闻" }] } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "被改写的回答" }] } },
+			{ type: "message", message: { role: "user", content: [{ type: "text", text: "展开说说" }] } },
+		],
+	});
+	await trigger({ args: { ...args, GeminiWebSearch: "1" }, url: FOLLOW_UP(created(first.frames)), body: alteredHistory });
+	assert.deepEqual(up.requests[4].body.input, [
+		{ type: "user_input", content: [{ type: "text", text: "今天有什么新闻" }] },
+		{ type: "model_output", content: [{ type: "text", text: "被改写的回答" }] },
+		{ type: "user_input", content: [{ type: "text", text: "展开说说" }] },
+	]);
+
+	// 同会话关闭 GeminiWebSearch 后继续追问：回到 OpenAI 兼容接口，只带纯文本消息，不混入 geminiSteps
+	await trigger({ args: { ...args, GeminiWebSearch: "0" }, url: FOLLOW_UP(created(first.frames)), body: followUp("总结一句", choiceOf(third.frames)) });
+	assert.equal(up.requests[5].url, "/v1beta/openai/chat/completions");
+	assert.deepEqual(up.requests[5].body.messages.slice(1), [
+		{ role: "user", content: "今天有什么新闻" },
+		{ role: "assistant", content: "被改写的回答" },
+		{ role: "user", content: "展开说说" },
+		{ role: "assistant", content: "二轮补充。" },
+		{ role: "user", content: "总结一句" },
+	]);
+
+	// preview / latest 模型不走 /v1/interactions，直接走 OpenAI 兼容接口且保留画图工具
+	for (const model of ["gemini-3-flash-preview", "gemini-flash-latest"]) {
+		const prevLen = up.requests.length;
+		await trigger({ args: { ...args, GeminiModel: model, GeminiWebSearch: "1" }, body: ask("测试模型") });
+		assert.equal(up.requests.length, prevLen + 1);
+		assert.equal(up.requests[prevLen].url, "/v1beta/openai/chat/completions", model);
+		assert.deepEqual(up.requests[prevLen].body.tools.map(tool => tool.function?.name), ["generate_image"], model);
+	}
+
+	// 写作工具与视觉智能不联网，仍走 OpenAI 兼容接口
+	await trigger({ args: { ...args, GeminiWebSearch: "1" }, body: writeAsk("写一段话") });
+	assert.equal(up.requests[8].url, "/v1beta/openai/chat/completions");
+	assert.equal("tools" in up.requests[8].body, false);
+
+	await trigger({ args: { ...args, GeminiWebSearch: "1" }, headers: { "user-agent": AGENTS.vision }, body: visionBody([IMG]) });
+	assert.equal(up.requests[9].url, "/v1beta/openai/chat/completions");
+	assert.equal("tools" in up.requests[9].body, false);
+
+	// 正式版模型被上游拒绝 google_search 时退回 OpenAI 兼容接口
+	const fallback = await trigger({ args: { ...args, GeminiModel: "gemini-2.5-flash", GeminiWebSearch: "1" }, body: ask("试试降级") });
+	assert.equal(fallback.json.content, "普通回答");
+	assert.equal(up.requests[10].url, "/v1/interactions");
+	assert.equal(up.requests[11].url, "/v1beta/openai/chat/completions");
+	assert.equal(up.requests[11].headers.authorization, "Bearer AIza-req");
+	assert.equal("tools" in up.requests[11].body, false);
+});
+
+test("联网搜索（Gemini）完整历史带图签名校验：保存照片时仅原图一致才补回签名，换图或未保存原图时跳过补回", async t => {
+	const photoA = { type: "image_url", image_url: { url: "data:image/jpeg;base64,QUFBQQ==" } };
+	const photoB = { type: "image_url", image_url: { url: "data:image/jpeg;base64,QkJCQg==" } };
+	const stepsA = [
+		{ type: "thought", signature: "sig-photo-A" },
+		{ type: "model_output", content: [{ type: "text", text: "这是照片 A。" }] },
+	];
+	const up = await startUpstream((_, res) => reply(res, { object: "interaction", status: "completed", steps: stepsA }));
+	t.after(async () => {
+		surge.route = url => url;
+		await up.close();
+	});
+	surge.reset();
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+	const fullWithPhoto = photo =>
+		JSON.stringify({
+			input: [
+				{ type: "message", message: { role: "user", content: [{ type: "text", text: "这是什么" }, photo] } },
+				{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "这是照片 A。" }] } },
+				{ type: "message", message: { role: "user", content: [{ type: "text", text: "详细说说" }] } },
+			],
+		});
+
+	// SaveSessionImages=1：原图一致补回签名，换图 B 不补回旧签名
+	const argsSave = { Provider: "gemini", GeminiKey: "AIza-img", GeminiWebSearch: "1", SaveSessionImages: "1" };
+	const s1 = await trigger({ args: argsSave, body: siriBody([{ type: "text", text: "这是什么" }, photoA]) });
+	await trigger({ args: argsSave, url: FOLLOW_UP(created(s1.frames)), body: fullWithPhoto(photoA) });
+	assert.equal(up.requests[1].body.input[1].signature, "sig-photo-A", "原图一致时补回签名");
+
+	const s2 = await trigger({ args: argsSave, body: siriBody([{ type: "text", text: "这是什么" }, photoA]) });
+	await trigger({ args: argsSave, url: FOLLOW_UP(created(s2.frames)), body: fullWithPhoto(photoB) });
+	assert.equal(up.requests[3].body.input.some(step => step.signature === "sig-photo-A"), false, "替换图片后不误补旧签名");
+
+	// SaveSessionImages=0：本地无原图（仅存 IMAGE_GONE 占位），无法核验图片一致性，跳过补回签名
+	const argsNoSave = { Provider: "gemini", GeminiKey: "AIza-img", GeminiWebSearch: "1", SaveSessionImages: "0" };
+	const s3 = await trigger({ args: argsNoSave, body: siriBody([{ type: "text", text: "这是什么" }, photoA]) });
+	await trigger({ args: argsNoSave, url: FOLLOW_UP(created(s3.frames)), body: fullWithPhoto(photoA) });
+	assert.equal(up.requests[5].body.input.some(step => step.signature === "sig-photo-A"), false, "未保存原图时跳过补回签名");
+	const s4 = await trigger({ args: argsNoSave, body: siriBody([{ type: "text", text: "这是什么" }, photoA]) });
+	await trigger({ args: argsNoSave, url: FOLLOW_UP(created(s4.frames)), body: fullWithPhoto(photoB) });
+	assert.equal(up.requests[7].body.input.some(step => step.signature === "sig-photo-A"), false, "未保存原图且换图时同样跳过补回");
 });

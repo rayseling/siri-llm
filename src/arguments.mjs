@@ -34,7 +34,8 @@ export const ARGUMENTS = [
 	{ name: "RelayKey", value: "", desc: ["[中转] 密钥", "自己搭的中转不需要密钥时可以留空。"] },
 	{ name: "RelayModel", value: "", desc: ["[中转] 模型名称", "按中转给的名称填写，必填。"] },
 	{ name: "RelayFormat", value: "openai", options: ["openai", "responses", "anthropic"], desc: ["[中转] 接口格式", "    ├ openai: OpenAI Chat 格式（/chat/completions）", "    ├ responses: OpenAI Responses 格式（/responses，支持 GPT 联网）", "    └ anthropic: Claude 格式（/messages，支持 Claude/Gemini 联网）", "不确定就保持 openai。"] },
-	{ name: "WebSearch", value: "0", options: ON_OFF, desc: ["[联网] 联网搜索", "    ├ 1: 先上网搜索再回答并附来源卡片", "    └ 0: 不联网（默认）", "支持 Responses、Claude 格式（含中转/自定义）以及 DeepSeek deepseek-flash。"] },
+	{ name: "WebSearch", value: "0", options: ON_OFF, desc: ["[联网] 联网搜索", "    ├ 1: 先上网搜索再回答并附来源卡片", "    └ 0: 不联网（默认）", "支持 Responses、Claude 格式（含中转/自定义）以及 DeepSeek deepseek-flash；内置 Gemini 见 GeminiWebSearch。"] },
+	{ name: "GeminiWebSearch", value: "0", options: ON_OFF, desc: ["[联网] Gemini 原生搜索", "    ├ 1: 内置 Gemini（仅正式版）走原生 Interactions API v1 联网并附来源卡片（与画图互斥）", "    └ 0: 不联网（默认）", "独立于 WebSearch，避免切到 Gemini 时自动开启。Google 搜索数据仍按条款留存 30 天，且 Siri 无法展示搜索建议组件。"] },
 	{
 		name: "ImageProvider",
 		value: "",

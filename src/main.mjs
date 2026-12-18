@@ -171,7 +171,44 @@ async function converse(cfg, messages, started) {
 	const call = reply.toolCalls.find(item => item.name === IMAGE_TOOL.name);
 	if (call) return drawImage(cfg, messages, call, reply.text, left);
 	const text = reply.text.trim();
-	return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }) } : fail("模型没有返回内容。");
+	return text ? { ok: true, kind: "text", text, ...(reply.annotations && { annotations: reply.annotations }), ...(reply.steps && { geminiSteps: reply.steps }) } : fail("模型没有返回内容。");
+}
+
+/** 抽取消息中除照片占位外的纯文本，用于完整历史请求对齐本地会话以补回 geminiSteps */
+const plainTextOf = m =>
+	(m?.parts ?? [])
+		.filter(p => p?.type === "text" && p.text !== IMAGE_GONE)
+		.map(p => p.text ?? "")
+		.join("\n")
+		.trim();
+const imagesOf = m => (m?.parts ?? []).filter(p => p?.type === "image");
+const hasGoneImage = m => (m?.parts ?? []).some(p => p?.type === "text" && p.text === IMAGE_GONE);
+const sameImages = (a, b) => a.length === b.length && a.every((img, i) => img.mime === b[i].mime && img.data === b[i].data);
+const sameTurn = (storedMsg, askedMsg) => {
+	if (storedMsg?.role !== askedMsg?.role || plainTextOf(storedMsg) !== plainTextOf(askedMsg)) return false;
+	// 本地未保存原图（存在 IMAGE_GONE 占位）时无法确认图片一致性，跳过签名恢复
+	if (hasGoneImage(storedMsg) || hasGoneImage(askedMsg)) return false;
+	return sameImages(imagesOf(storedMsg), imagesOf(askedMsg));
+};
+
+/** 客户端在追问里自带完整历史时，与本地会话对齐并补回对应轮次的 geminiSteps（不重复拼接正文） */
+function restoreGeminiSteps(asked, stored) {
+	if (!Array.isArray(stored) || stored.length === 0) return { messages: asked, restored: 0 };
+	const historyLen = asked.length > 0 && asked.at(-1).role === "user" ? asked.length - 1 : asked.length;
+	if (historyLen <= 0) return { messages: asked, restored: 0 };
+	const overlap = Math.min(historyLen, stored.length);
+	const askedStart = historyLen - overlap;
+	const storedStart = stored.length - overlap;
+	for (let i = 0; i < overlap; i++) if (!sameTurn(stored[storedStart + i], asked[askedStart + i])) return { messages: asked, restored: 0 };
+	let restored = 0;
+	const messages = asked.map((m, index) => {
+		if (index < askedStart || index >= historyLen || m.role !== "assistant" || Array.isArray(m.geminiSteps)) return m;
+		const prev = stored[storedStart + (index - askedStart)];
+		if (!Array.isArray(prev?.geminiSteps) || prev.geminiSteps.length === 0) return m;
+		restored++;
+		return { ...m, geminiSteps: prev.geminiSteps };
+	});
+	return { messages, restored };
 }
 
 /**
@@ -185,13 +222,18 @@ async function converse(cfg, messages, started) {
 function openSession(url, asked, sessionOpts) {
 	const id = sessionIdOf(url);
 	if (!id) return { session: { id: newSessionId(), resumed: false }, messages: asked };
-	// 请求里已经带着之前的回答，说明发来的就是完整的对话，不用再接
-	const before = asked.some(message => message.role === "assistant") ? [] : recallConversation(id, sessionOpts);
-	const photos = before.flatMap(message => message.parts).filter(part => part.type === "image").length;
-	if (before.length) log.info(`追问：带上前文 ${before.length} 条，照片 ${photos} 张`);
+	const stored = recallConversation(id, sessionOpts);
+	// 请求里已经带着之前的回答，说明发来的就是完整的对话：不再拼接正文，仅在对齐匹配时补回本地保存的 geminiSteps
+	if (asked.some(message => message.role === "assistant")) {
+		const { messages, restored } = restoreGeminiSteps(asked, stored);
+		if (restored > 0) log.info(`追问（完整历史）：已从本地补回 ${restored} 轮 Gemini 原始步骤`);
+		return { session: { id, resumed: true }, messages };
+	}
+	const photos = stored.flatMap(message => message.parts).filter(part => part.type === "image").length;
+	if (stored.length) log.info(`追问：带上前文 ${stored.length} 条，照片 ${photos} 张`);
 	else if (sessionOpts?.ttlMs === 0) log.info("追问：已关闭上下文保留（SessionTTL=0），只按这一句回答");
 	else log.warn("追问：没找到这段对话的前文（已过期、已切换服务商或没存下来），只按这一句回答");
-	return { session: { id, resumed: true }, messages: [...before, ...asked] };
+	return { session: { id, resumed: true }, messages: [...stored, ...asked] };
 }
 
 /** 拦截请求并返回本地错误文本；无法构造正常响应时终止连接（fail-closed，绝不放行给千问） */
@@ -255,6 +297,9 @@ export async function run() {
 		const { session, messages } = cfg.ok ? openSession(globalThis.$request?.url, request.messages, sessionOpts) : { session: { id: existingId || newSessionId(), resumed: Boolean(existingId) }, messages: request.messages };
 		activeSession = session;
 		const started = Date.now();
+		if (cfg.ok && feature === "chat" && cfg.provider === "gemini" && args.GeminiWebSearch === "1" && !cfg.serverTools) {
+			log.warn(`Gemini 模型 ${cfg.model} 不支持 v1 原生搜索（仅正式版），本次按普通对话发送`);
+		}
 		const outcome = cfg.ok ? await (mode === "compose" ? compose : feature === "vision" ? see : converse)(cfg, messages, started) : { ok: false, kind: "text", text: lines("还没配置好", `原因：${cfg.error}`, `处理：${FIX_HINT}`), error: cfg.error };
 		const ms = Date.now() - started;
 		recordRequest({ ok: outcome.ok, kind: outcome.kind, feature, provider: cfg.provider, label: cfg.label, model: cfg.model, ms, chars: outcome.text.length, error: outcome.error });
@@ -272,7 +317,7 @@ export async function run() {
 					log.info("对话历史或隐私设置已在请求期间变更，跳过保存本次上下文");
 				} else {
 					const talk = cfg.vision && cfg.saveSessionImages && latestSaveImages ? messages : stripImages(messages, IMAGE_GONE);
-					rememberConversation(session.id, [...talk, { role: "assistant", parts: [{ type: "text", text: outcome.text }] }], {
+					rememberConversation(session.id, [...talk, { role: "assistant", parts: [{ type: "text", text: outcome.text }], ...(outcome.geminiSteps && { geminiSteps: outcome.geminiSteps }) }], {
 						ttlMs: latestTTL * 1000,
 						scope: cfg.sessionScope,
 						saveImages: latestSaveImages,

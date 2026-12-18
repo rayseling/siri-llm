@@ -146,6 +146,7 @@ RULES.VisionPrompt = raw => {
 // 接管项的开关、联网搜索开关、追问保存照片开关
 for (const { arg } of FEATURES) RULES[arg] = toggle;
 RULES.WebSearch = toggle;
+RULES.GeminiWebSearch = toggle;
 RULES.SaveSessionImages = toggle;
 // 每家服务商的密钥和模型名称
 for (const { arg, label } of Object.values(PROVIDERS)) {

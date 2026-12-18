@@ -22,7 +22,7 @@ Surge、Loon、Quantumult X、Stash、Shadowrocket 通用：把 Siri 的通用�
 
 写作工具的「撰写」和视觉智能也一并接管，每一项都能单独开关，关掉的原样交给千问。
 支持 Grok、Claude、GPT、Gemini、DeepSeek，以及 OpenAI 兼容和 Claude 格式的中转，还能添加自己的服务商。
-Responses、Claude 格式和 DeepSeek 可以打开联网搜索，回答附来源卡片。
+内置 Gemini（正式版）、Responses、Claude 格式和 DeepSeek 可以打开联网搜索，回答附来源卡片。
 Gemini、ChatGPT 和 Grok 可以基于你发来的照片改图。
 
 ## 打开方法
@@ -77,6 +77,11 @@ Surge 和 Stash 的脚本默认一天更新一次，想马上用新版，在工�
 - **会话隐私控制**：默认 `SessionTTL=600`（10 分钟）、`SaveSessionImages=0`（不持久化照片），支持在面板「维护 → 清除对话历史」一键删除，并通过会话版本号防止在途请求在清除或改配置后把旧上下文写回。无论在面板还是模块参数中将 `SessionTTL` 设为 `0`，均表示不保存并在下次请求（读取配置后立即执行，包括接管已关闭或请求格式异常）或面板读写/保存时清除已有本地历史；若清除历史、关闭照片保存时的清理或「恢复为模块参数」存储删除失败，面板会明确弹出错误提示。
   - **惰性过期**：超过 `SessionTTL` 的会话在下次读取或写入时才会被清理；若长时间未使用模块，过期数据可能暂留本地存储，但再次读取时不会被继续使用。
   - **隔离边界**：切换服务商仅清空并隔离本模块保存在本地的续聊历史；如果 iOS 在请求体中主动携带了完整的上一轮对话，脚本仍会将其交给当前服务商。
+- **内置 Gemini 原生联网搜索**（独立开关 `GeminiWebSearch`，默认 `0`，仅建议个人自用/评估）：
+  - **独立开关与模型限制**：使用独立的 `GeminiWebSearch` 参数（与 `WebSearch` 完全隔离，避免曾为 DeepSeek 等开启 `WebSearch=1` 的用户升级或切到 Gemini 时自动触发 Google 搜索并禁用画图）。仅当选择内置官方 `gemini`、打开 `GeminiWebSearch=1` 且模型为带版本号的正式版对话模型（由 `isGeminiSearchModel` 排除 `preview` / `latest` / `exp` / `experimental` / `image` / `tts` / `transcribe` / `embedding` / `live` / `omni` / `robotics` 及无版本号别名，如 `gemini-3-flash-preview`、`gemini-flash-latest`）时，切换到 Google Interactions API `v1`（`https://generativelanguage.googleapis.com/v1/interactions`，使用 `x-goog-api-key` 认证，携带 `tools: [{ type: "google_search" }]`，与画图互斥 `exclusive: true`）。不支持的模型不会请求 `v1/interactions`，而是继续走原 OpenAI 兼容 `/chat/completions`（对话与画图照常），并在设置面板与日志中提示；若正式版模型仍因不支持搜索/工具被上游拒绝（400/404/422），会自动降级回 `/chat/completions`。未开搜索的对话、写作工具、视觉智能与列模型保持原接口不变（已通过本地模拟 HTTP 与打包回归测试，待使用真实 Gemini API Key 在真机验证）。
+  - **追问原始步骤回传与图片防护**：按 Google 无状态多轮对话文档要求，模型生成的原始步骤（`thought` 及其 `signature`、`google_search_call`、`google_search_result`、`model_output` 等，过滤非对象与 `user_input`）会原样保存在本地 `SiriLLMSessions` 对应 `assistant` 消息的 `geminiSteps` 中，并在后续 Gemini 联网追问（含客户端携带完整对话历史的追问，对齐匹配后自动补回）时展开回传；降级或改走 OpenAI/其他格式时仅读取纯文本 `parts`，不会跨协议混入。单段对话 `geminiSteps` 序列化总量上限为 `KEEP_STEPS_CHARS`（`200,000` 字符，单条超限剥离该条步骤、多轮超限按整轮淘汰最早消息；存储写入失败时回退仅存纯文本）；若步骤内意外包含图片数据，在 `SaveSessionImages=0` 或关闭照片保存执行清理时会整条剥离对应 `geminiSteps`，并随 `SessionTTL` 过期、手动清除或切换服务商一起清理。
+  - **数据留存（重要）**：请求强制传 `store: false` **仅关闭** Interactions API 自身的交互状态与 AI Studio 日志存储（否则 Paid Tier 默认留存 55 天、Free Tier 默认 1 天）。按 Google Gemini API《Grounding with Google Search》条款，开启 Google 搜索后，**提示词、提供的上下文与输出仍会被 Google 保存 30 天**，用于生成搜索结果与系统调试测试；此外 Paid 额度仍有安全/滥用审计的短期日志，Free 额度（EEA/瑞士/英国除外）提交内容可能被用于改进产品与人工审核。
+  - **未展示及本地暂存搜索建议（条款风险）**：Siri 扩展协议仅支持纯文本与 `url_citation` 来源卡片，无法渲染 Google 返回的 `search_suggestions` HTML/CSS 搜索建议组件（本模块不会强行拼接或改写其 HTML），且 Siri 并非用户自有应用；同时在 `SessionTTL > 0` 时，本地 `SiriLLMSessions` 为满足无状态签名回传会随 `google_search_result` 暂存其中的 `search_suggestions`（直至过期或清除）。上述行为与 Google《Grounding with Google Search》中关于自有应用展示、与 Search Suggestions 共同展示及存储限制等条款存在不一致风险。如需严格遵循条款或避免 Google 的 30 天服务端搜索留存，请保持 `GeminiWebSearch=0`；将 `SessionTTL` 设为 `0` 仅可避免本地暂存会话与搜索建议，不能消除 Google 的 30 天服务端留存。
 - **构建产物瘦身**：`bundle-options.mjs` 在打包运行时脚本时仅保留 `src/arguments.mjs` 中的 `name` 与 `value`，各平台配置文件仍由完整源码生成并保留全部参数说明。
 
 ## 免责声明

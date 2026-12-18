@@ -816,6 +816,35 @@ test("联网搜索：只有对话用 DeepSeek 时才有这张卡片；点开关�
 	assert.deepEqual(readSettings(), { WebSearch: "1" });
 	assert.equal(panel.isOn("联网搜索"), true);
 
+	// DeepSeek 已保存 WebSearch=1，切到内置 Gemini 时独立开关 GeminiWebSearch 默认仍关闭，不误禁用画图
+	panel.choose(panel.select("对话模型", "服务商"), "gemini");
+	assert.ok(panel.titles().includes("联网搜索"), "切到内置 Gemini 显示联网搜索");
+	assert.equal(panel.isOn("联网搜索"), false, "Gemini 使用独立开关，不继承 DeepSeek 的 WebSearch=1");
+	assert.match(panel.section("联网搜索").querySelector(".hint").textContent, /独立开关.*30 天/);
+	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("这时不能画图"), "未打开 GeminiWebSearch 时照常画图");
+
+	panel.toggle("联网搜索");
+	assert.equal(panel.isOn("联网搜索"), true);
+	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：这时 Siri 不能画图。"]);
+	assert.match(panel.section("绘图").querySelector(".foot").textContent, /联网搜索打开着，这时不能画图/);
+
+	// 输入 preview / latest 模型时实时同步提示不支持，且不再误提示不能画图
+	panel.type(panel.input("对话模型", "模型"), "gemini-3-flash-preview");
+	assert.match(panel.section("联网搜索").querySelector(".hint").textContent, /不支持/);
+	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：当前模型不支持，将走普通对话且照常画图。"]);
+	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("这时不能画图"));
+
+	panel.type(panel.input("对话模型", "模型"), "gemini-3.5-flash-lite");
+	assert.deepEqual(panel.activeNote("联网搜索"), ["打开：这时 Siri 不能画图。"]);
+	panel.button("保存").click();
+	await panel.settle();
+	assert.equal(readSettings().GeminiWebSearch, "1", "保存写入独立的 GeminiWebSearch");
+	assert.equal(readSettings().WebSearch, "1", "原有 WebSearch 不受影响");
+	panel.toggle("联网搜索");
+	panel.button("保存").click();
+	await panel.settle();
+	assert.equal(readSettings().GeminiWebSearch, "0");
+
 	panel.choose(panel.select("对话模型", "服务商"), "grok");
 	assert.ok(!panel.titles().includes("联网搜索"), "换成别家，这张卡片就没了");
 	assert.ok(!panel.section("绘图").querySelector(".foot").textContent.includes("联网搜索"), "别家服务商用不了联网搜索，不提它");

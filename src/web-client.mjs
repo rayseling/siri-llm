@@ -567,7 +567,7 @@ export function client(boot) {
 				),
 			);
 		}
-		rows.push(textRow({ title: "模型", name: modelName(item), placeholder: item.model || "必填", after: linkButton("选择", () => pickModel("chat")) }));
+		rows.push(textRow({ title: "模型", name: modelName(item), placeholder: item.model || "必填", onedit: syncSearch, after: linkButton("选择", () => pickModel("chat")) }));
 		rows.push(secretRow("密钥", item), clearKeyRow(item, "model"));
 		return group("对话模型", rows, item.relay ? "自己搭的中转不需要密钥时，密钥可以留空。\n地址写到 /v1 为止，只写域名会自动补上 /v1。" : "密钥在服务商的开发者平台创建。\n网页版订阅的登录用不了。", MODEL_HINT);
 	};
@@ -614,12 +614,17 @@ export function client(boot) {
 		return item.id === "claude" ? "anthropic" : "openai";
 	};
 
-	/** 当前对话服务商能否开启联网搜索：支持 Responses、Claude 格式以及 DeepSeek；exclusive 表示与画图互斥 */
+	/** 当前对话服务商能否开启联网搜索：支持 Responses、Claude 格式以及 DeepSeek、Gemini；exclusive 表示与画图互斥 */
 	const searchCapability = () => {
 		const item = provider();
 		const format = chatFormat();
 		const model = val(modelName(item)) || item.model || "";
 		if (item.id === "deepseek") return { hint: "只有 deepseek-flash 支持", exclusive: true };
+		if (item.id === "gemini") {
+			const id = model.trim().replace(/^models\//, "");
+			const ok = /^gemini-\d+(?:\.\d+)*-[a-z0-9-]+$/i.test(id) && !/(?:^|-)(?:preview|latest|exp|experimental|image|tts|transcribe|embedding|live|omni|robotics)(?:-|$)/i.test(id);
+			return ok ? { arg: "GeminiWebSearch", hint: "独立开关，仅正式版；Google 留存 30 天，Siri 不展示搜索建议", exclusive: true } : { arg: "GeminiWebSearch", hint: "此模型不支持 v1 搜索（请改用正式版）", exclusive: false, off: true };
+		}
 		if (format === "responses") return { hint: "使用 Responses 原生 web_search", exclusive: false };
 		if (format === "anthropic") {
 			const isGemini = /gemini/i.test(model);
@@ -629,14 +634,28 @@ export function client(boot) {
 	};
 
 	/** 联网搜索现在是不是打开（含还没保存的修改） */
-	const searchOn = () => Boolean(searchCapability()) && val("WebSearch") === "1";
-	const searchExclusiveOn = () => Boolean(searchCapability()?.exclusive) && val("WebSearch") === "1";
+	const syncSearch = () => {
+		if (searchCapability()) {
+			renderOne("search");
+			renderOne("image");
+		}
+	};
+	const searchArg = cap => cap?.arg || "WebSearch";
+	const searchOn = () => {
+		const c = searchCapability();
+		return Boolean(c && !c.off) && val(searchArg(c)) === "1";
+	};
+	const searchExclusiveOn = () => {
+		const c = searchCapability();
+		return Boolean(c?.exclusive) && val(searchArg(c)) === "1";
+	};
 
 	/** 联网搜索：开关 + 说明。当前服务商/格式不支持时不显示 */
 	const searchCard = () => {
 		const cap = searchCapability();
 		if (!cap) return null;
-		const on = val("WebSearch") === "1";
+		const key = searchArg(cap);
+		const on = val(key) === "1";
 		return h(
 			"section",
 			{ class: "card" },
@@ -645,7 +664,7 @@ export function client(boot) {
 				{ class: "card-head" },
 				grow(h("h2", {}, "联网搜索"), h("p", { class: "hint" }, cap.hint)),
 				switchControl(on, "联网搜索", next => {
-					edit("WebSearch", next ? "1" : "0");
+					edit(key, next ? "1" : "0");
 					renderPage();
 				}),
 			),
@@ -653,7 +672,7 @@ export function client(boot) {
 				"div",
 				{ class: "explain" },
 				h("p", { class: "summary" }, "回答前先上网搜索，回答里附上来源卡片。"),
-				h("p", { class: "state" + (on ? " active" : "") }, cap.exclusive ? "打开：这时 Siri 不能画图。" : "打开：可与画图同时使用。"),
+				h("p", { class: "state" + (on ? " active" : "") }, cap.off ? "打开：当前模型不支持，将走普通对话且照常画图。" : cap.exclusive ? "打开：这时 Siri 不能画图。" : "打开：可与画图同时使用。"),
 				h("p", { class: "state" + (on ? "" : " active") }, "关闭：只用模型自己的知识回答。"),
 			),
 		);
@@ -1140,6 +1159,7 @@ export function client(boot) {
 									edit(name, id);
 									closeSheet();
 									renderOne(target === "image" ? "image" : "model");
+									if (target !== "image") syncSearch();
 								},
 							},
 							id,

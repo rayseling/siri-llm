@@ -14,6 +14,8 @@ export const KEEP_MS = 10 * 60 * 1000;
 export const KEEP_SESSIONS = 6;
 export const KEEP_MESSAGES = 24;
 export const KEEP_CHARS = 24_000;
+/** 单段对话保存的 Gemini 原始步骤序列化字符上限，防止思考签名与搜索结果撑爆本地存储 */
+export const KEEP_STEPS_CHARS = 200_000;
 /** 照片（base64）合计最多留几个字符：Surge 单个存储值最大 4MB，要给文字留足余量 */
 export const KEEP_PHOTO_CHARS = 2_400_000;
 
@@ -139,8 +141,27 @@ export function countSessions(nowOrOptions) {
 	return pruneLiveEntries(now, ttlMs).length;
 }
 
-/** 判断已保存的会话对象中是否仍包含图片数据 */
-const hasImages = sessions => Object.values(sessions).some(entry => Array.isArray(entry?.messages) && entry.messages.some(message => Array.isArray(message?.parts) && message.parts.some(part => part?.type === "image")));
+/** 检查 geminiSteps 中是否意外携带图片数据（不原地修改步骤以免破坏签名，含图时整条剥离） */
+function hasStepImage(value) {
+	if (!value || typeof value !== "object") return false;
+	if (Array.isArray(value)) return value.some(hasStepImage);
+	if (value.type === "image" || value.inlineData || value.inline_data || value.image_url) return true;
+	const mime = value.mime_type ?? value.mimeType ?? value.mime;
+	if (typeof mime === "string" && /^image\//i.test(mime)) return true;
+	return Object.values(value).some(hasStepImage);
+}
+
+const dropSteps = m => {
+	if (!m.geminiSteps) return m;
+	const { geminiSteps: _, ...rest } = m;
+	return rest;
+};
+
+/** 剥离消息中的照片及含图片数据的 geminiSteps（不破坏不含图片的步骤签名） */
+const stripAllImages = messages => stripImages(messages, IMAGE_GONE).map(m => (hasStepImage(m.geminiSteps) ? dropSteps(m) : m));
+
+/** 判断已保存的会话对象中是否仍包含图片数据（含 geminiSteps 内的图片数据） */
+const hasImages = sessions => Object.values(sessions).some(entry => Array.isArray(entry?.messages) && entry.messages.some(message => (Array.isArray(message?.parts) && message.parts.some(part => part?.type === "image")) || hasStepImage(message?.geminiSteps)));
 
 /**
  * 将已保存会话中的照片全部替换为占位文字，并更新会话版本号阻止在途请求写入旧照片。
@@ -159,7 +180,7 @@ export function stripStoredSessionImages({ strict = false } = {}) {
 	try {
 		const raw = readSessions();
 		if (hasImages(raw)) {
-			const stripped = Object.entries(raw).map(([id, entry]) => (entry && Array.isArray(entry.messages) ? [id, { ...entry, messages: stripImages(entry.messages, IMAGE_GONE) }] : [id, entry]));
+			const stripped = Object.entries(raw).map(([id, entry]) => (entry && Array.isArray(entry.messages) ? [id, { ...entry, messages: stripAllImages(entry.messages) }] : [id, entry]));
 			if (Storage.setItem(KEY, Object.fromEntries(stripped)) === false || hasImages(readSessions())) {
 				ok = false;
 				reason = reason || "写入本地存储失败。";
@@ -177,11 +198,16 @@ export function stripStoredSessionImages({ strict = false } = {}) {
 }
 
 const charsOf = messages => messages.reduce((sum, message) => sum + message.parts.reduce((count, part) => count + (part.text?.length ?? 0), 0), 0);
+const stepsSize = m => (Array.isArray(m.geminiSteps) ? JSON.stringify(m.geminiSteps).length : 0);
 
 /** 太长就从最早的开始丢，并保证开头是用户说的话 */
 function fit(messages) {
-	let kept = messages.slice(-KEEP_MESSAGES);
-	while (kept.length && (kept[0].role !== "user" || charsOf(kept) > KEEP_CHARS)) kept = kept.slice(1);
+	let kept = messages.slice(-KEEP_MESSAGES).map(m => (stepsSize(m) > KEEP_STEPS_CHARS ? dropSteps(m) : m));
+	let steps = kept.reduce((sum, m) => sum + stepsSize(m), 0);
+	while (kept.length && (kept[0].role !== "user" || charsOf(kept) > KEEP_CHARS || steps > KEEP_STEPS_CHARS)) {
+		steps -= stepsSize(kept[0]);
+		kept = kept.slice(1);
+	}
 	return kept;
 }
 
@@ -196,7 +222,7 @@ function thinPhotos(entries, room) {
 		room -= part.data.length;
 		return part;
 	};
-	const thinMessages = messages => messages.reduceRight((kept, message) => [{ ...message, parts: message.parts.map(thin) }, ...kept], []);
+	const thinMessages = messages => messages.reduceRight((kept, message) => [{ ...(room === 0 && hasStepImage(message.geminiSteps) ? dropSteps(message) : message), parts: message.parts.map(thin) }, ...kept], []);
 	return entries.reduceRight((kept, [id, entry]) => [[id, { ...entry, messages: thinMessages(entry.messages) }], ...kept], []);
 }
 
@@ -222,7 +248,7 @@ export function recallConversation(id, nowOrOptions) {
 	const found = live.find(([key]) => key === id)?.[1];
 	if (!found) return [];
 	if ((found.scope ?? "") !== scope) return [];
-	return saveImages ? found.messages : stripImages(found.messages, IMAGE_GONE);
+	return saveImages ? found.messages : stripAllImages(found.messages);
 }
 
 /**
@@ -245,7 +271,7 @@ export function rememberConversation(id, messages, nowOrOptions) {
 			if (!removed.ok) log.warn(`清理对话失败：${removed.reason}`);
 			return removed.ok;
 		}
-		const source = saveImages ? messages : stripImages(messages, IMAGE_GONE);
+		const source = saveImages ? messages : stripAllImages(messages);
 		const kept = fit(source);
 		const others = Object.entries(readSessions()).filter(([key, entry]) => key !== id && isLiveEntry(entry, now, ttlMs) && (!scope || entry.scope === scope));
 		if (kept.length) others.push([id, { t: now, ...(scope && { scope }), messages: kept }]);
@@ -255,14 +281,21 @@ export function rememberConversation(id, messages, nowOrOptions) {
 			if (!removed.ok) log.warn(`清理对话失败：${removed.reason}`);
 			return removed.ok;
 		}
+		const trySave = list => {
+			try {
+				save(list);
+			} catch {
+				save(list.map(([k, v]) => [k, { ...v, messages: v.messages.map(dropSteps) }]));
+			}
+		};
 		if (saveImages) {
 			try {
 				save(thinPhotos(entries, KEEP_PHOTO_CHARS));
 			} catch {
-				// 带着照片存不进去：只存文字，追问时至少还有文字前文
-				save(thinPhotos(entries, 0));
+				// 带着照片存不进去：先丢照片，仍失败再丢 Gemini 原始步骤，至少保留文字前文
+				trySave(thinPhotos(entries, 0));
 			}
-		} else save(thinPhotos(entries, 0));
+		} else trySave(thinPhotos(entries, 0));
 		return true;
 	} catch (error) {
 		log.warn(`没能存下这段对话，追问时模型会看不到前文：${error?.message ?? error}`);

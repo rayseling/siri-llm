@@ -6,10 +6,19 @@ export const DEEPSEEK_WEB_TOOLS = [{ type: "deepseek_web_search" }, { type: "dee
 export const RESPONSES_WEB_TOOLS = [{ type: "web_search" }];
 /** Anthropic Messages 的原生联网搜索工具（部分兼容中转也可为 Gemini 映射 Google Search） */
 export const ANTHROPIC_WEB_TOOLS = [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }];
+/** Gemini 原生 Interactions API 的 Google 搜索工具 */
+export const GEMINI_WEB_TOOLS = [{ type: "google_search" }];
+const GEMINI_NON_SEARCH = /(?:^|-)(?:preview|latest|exp|experimental|image|tts|transcribe|embedding|live|omni|robotics)(?:-|$)/i;
+/** 判断模型名是否为支持 Interactions API v1 搜索的 Gemini 正式版对话模型 */
+export const isGeminiSearchModel = model => {
+	const id = String(model ?? "").trim().replace(/^models\//, "");
+	return /^gemini-\d+(?:\.\d+)*-[a-z0-9-]+$/i.test(id) && !GEMINI_NON_SEARCH.test(id);
+};
 
 /**
  * 解析当前配置对应的服务端联网搜索工具。
  * - DeepSeek：仅 deepseek-flash 支持，且不能与客户端工具混用（exclusive: true）
+ * - Gemini：内置官方 Gemini 正式版对话模型走原生 Interactions API v1，与画图工具互斥（exclusive: true）；preview / latest 等返回 null 走普通对话
  * - Responses 格式：原生 web_search，可与画图工具共存
  * - Claude（anthropic）格式：原生 web_search_20250305；Claude 模型可与画图共存，Gemini 模型走中转 Google Search 时不能混客户端工具（exclusive: true）
  * @param {{provider:string,format:string,model:string}} cfg 基础配置
@@ -17,6 +26,7 @@ export const ANTHROPIC_WEB_TOOLS = [{ type: "web_search_20250305", name: "web_se
  */
 export function resolveServerTools({ provider, format, model }) {
 	if (provider === "deepseek") return /^deepseek-flash$/i.test(model) ? { tools: DEEPSEEK_WEB_TOOLS, exclusive: true } : null;
+	if (provider === "gemini") return isGeminiSearchModel(model) ? { tools: GEMINI_WEB_TOOLS, exclusive: true } : null;
 	if (format === "responses") return { tools: RESPONSES_WEB_TOOLS, exclusive: false };
 	if (format === "anthropic") return { tools: ANTHROPIC_WEB_TOOLS, exclusive: /gemini/i.test(model) };
 	return null;

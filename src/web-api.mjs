@@ -105,6 +105,7 @@ export function buildView() {
 	// 开关统一成 1 / 0（接管项没填、填空都是打开；联网搜索和追问保存照片只有填 1 才是打开）
 	for (const item of features) values[item.arg] = item.enabled ? "1" : "0";
 	values.WebSearch = args.WebSearch === "1" ? "1" : "0";
+	values.GeminiWebSearch = args.GeminiWebSearch === "1" ? "1" : "0";
 	values.SaveSessionImages = args.SaveSessionImages === "1" ? "1" : "0";
 	// 自定义服务商：编号清单和每一份的设置；密钥只给遮蔽提示，额外请求头中的敏感头也脱敏返回
 	const customIds = parseIds(args.CustomIds);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { surge } from "./surge-global.mjs";
-import { KEEP_CHARS, KEEP_MESSAGES, KEEP_MS, KEEP_PHOTO_CHARS, KEEP_SESSIONS, recallConversation, rememberConversation } from "../src/session.mjs";
+import { KEEP_CHARS, KEEP_MESSAGES, KEEP_MS, KEEP_PHOTO_CHARS, KEEP_SESSIONS, KEEP_STEPS_CHARS, recallConversation, rememberConversation, stripStoredSessionImages } from "../src/session.mjs";
 import { IMAGE_GONE } from "../src/siri.mjs";
 
 const say = (role, text) => ({ role, parts: [{ type: "text", text }] });
@@ -179,4 +179,60 @@ test("存储写不进去（返回失败或抛错）：不抛出，返回 false�
 	}
 	assert.deepEqual(recallConversation("sess_a", 2), TALK);
 	assert.deepEqual(recallConversation("sess_b", 2), []);
+});
+
+test("Gemini 原始步骤（geminiSteps）：正常保存与取回；累计超限按整轮淘汰；单条超限剥离步骤；写入失败回退仅存文字", () => {
+	surge.reset();
+	const step = n => [{ type: "thought", signature: "S".repeat(n) }];
+	const small = [say("user", "u1"), { ...say("assistant", "a1"), geminiSteps: step(10) }];
+	assert.equal(rememberConversation("s1", small, { now: 1, scope: "gemini" }), true);
+	assert.deepEqual(recallConversation("s1", { now: 1, scope: "gemini" }), small);
+	assert.deepEqual(recallConversation("s1", { now: 1, scope: "deepseek" }), [], "切换服务商不带出 geminiSteps");
+
+	// 单条步骤本身超限：剥离该条 geminiSteps，保留文字前文
+	const huge = [say("user", "u"), { ...say("assistant", "a"), geminiSteps: step(KEEP_STEPS_CHARS) }];
+	rememberConversation("s2", huge, { now: 2, scope: "gemini" });
+	assert.deepEqual(recallConversation("s2", { now: 2, scope: "gemini" }), [say("user", "u"), say("assistant", "a")]);
+
+	// 多轮累计超限：按整轮淘汰最早的 user + assistant，保住最新一轮完整步骤
+	const half = Math.floor(KEEP_STEPS_CHARS * 0.6);
+	const twoTurns = [say("user", "u1"), { ...say("assistant", "a1"), geminiSteps: step(half) }, say("user", "u2"), { ...say("assistant", "a2"), geminiSteps: step(half) }];
+	rememberConversation("s3", twoTurns, { now: 3, scope: "gemini" });
+	assert.deepEqual(recallConversation("s3", { now: 3, scope: "gemini" }), twoTurns.slice(2));
+
+	// 写入存储因体积失败时回退为剥离 geminiSteps
+	surge.reset();
+	const { write } = globalThis.$persistentStore;
+	let attempts = 0;
+	try {
+		globalThis.$persistentStore.write = (value, key) => {
+			if (key === "SiriLLMSessions" && ++attempts === 1) return false;
+			return write(value, key);
+		};
+		assert.equal(rememberConversation("s4", small, { now: 4, scope: "gemini" }), true);
+	} finally {
+		globalThis.$persistentStore.write = write;
+	}
+	assert.deepEqual(recallConversation("s4", { now: 4, scope: "gemini" }), [say("user", "u1"), say("assistant", "a1")]);
+});
+
+test("Gemini 原始步骤含图片数据时遵循照片留存与清理策略：SaveSessionImages=0 不保存不取回，stripStoredSessionImages 彻底剥离", () => {
+	surge.reset();
+	const imgStep = [
+		{ type: "thought", signature: "sig-img" },
+		{ type: "google_search_result", result: [{ type: "image", mime_type: "image/png", data: "QUJD" }] },
+	];
+	const inlineStep = [{ type: "model_output", content: [{ inlineData: { mimeType: "image/jpeg", data: "QUJD" } }] }];
+	const withImgStep = [say("user", "搜图"), { ...say("assistant", "结果"), geminiSteps: imgStep }];
+
+	// SaveSessionImages=0：写入时直接剥离含图 geminiSteps，保留纯文本回答
+	assert.equal(rememberConversation("img0", withImgStep, { now: 1, scope: "gemini", saveImages: false }), true);
+	assert.deepEqual(recallConversation("img0", { now: 1, scope: "gemini", saveImages: true }), [say("user", "搜图"), say("assistant", "结果")]);
+
+	// SaveSessionImages=1：允许暂存，但 saveImages=false 读取时剥离，stripStoredSessionImages 后彻底从存储清除
+	assert.equal(rememberConversation("img1", [say("user", "搜图"), { ...say("assistant", "结果"), geminiSteps: inlineStep }], { now: 2, scope: "gemini", saveImages: true }), true);
+	assert.deepEqual(recallConversation("img1", { now: 2, scope: "gemini", saveImages: false }), [say("user", "搜图"), say("assistant", "结果")]);
+	assert.equal(stripStoredSessionImages({ strict: true }), true);
+	assert.deepEqual(recallConversation("img1", { now: 2, scope: "gemini", saveImages: true }), [say("user", "搜图"), say("assistant", "结果")]);
+	assert.ok(!surge.store.get("SiriLLMSessions").includes("QUJD"), "清理后本地存储不再残留步骤内图片数据");
 });

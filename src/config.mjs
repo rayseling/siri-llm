@@ -236,7 +236,8 @@ export function resolveConfig(args) {
 	const base = customId ? resolveCustom(args, customId) : resolveBuiltin(name, text);
 	if (!base.ok) return base;
 
-	const search = text("WebSearch") === "1" ? resolveServerTools(base) : null;
+	const searchKey = base.provider === "gemini" ? "GeminiWebSearch" : "WebSearch";
+	const search = text(searchKey) === "1" ? resolveServerTools(base) : null;
 	const image = search?.exclusive ? null : resolveImage(args);
 	const maxTokens = Number.parseInt(text("MaxTokens"), 10);
 	return {

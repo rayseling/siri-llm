@@ -357,3 +357,34 @@ test("请求脚本（打包后）：DeepSeek 打开联网搜索后带联网工�
 	assert.deepEqual(up.requests[0].body.tools, [{ type: "deepseek_web_search" }, { type: "deepseek_read_url" }]);
 	assert.deepEqual(up.requests[0].body.thinking, { type: "disabled" });
 });
+
+test("请求脚本（打包后）：Gemini 仅开 WebSearch=1 不联网，打开独立 GeminiWebSearch=1 后走 Interactions API v1", async t => {
+	const up = await startUpstream((req, res) =>
+		req.url === "/v1/interactions"
+			? reply(res, {
+					object: "interaction",
+					status: "completed",
+					steps: [{ type: "model_output", content: [{ type: "text", text: "Gemini 联网回答", annotations: [{ type: "url_citation", url: "https://ai.google.dev/news", title: "Google AI" }] }] }],
+				})
+			: reply(res, { choices: [{ message: { role: "assistant", content: "普通回答" } }] }),
+	);
+	t.after(() => up.close());
+	const surge = createSurge();
+	surge.route = url => url.replace("https://generativelanguage.googleapis.com", up.url);
+
+	const legacy = await runBundle("SiriLLM.request.js", { surge, body: siriBody([{ type: "text", text: "你好" }]), argument: argString({ Provider: "gemini", GeminiKey: "AIza-bundle", WebSearch: "1" }) });
+	assert.equal(joinDeltas(parseFrames(legacy.response.body)).json.content, "普通回答");
+	assert.equal(up.requests[0].url, "/v1beta/openai/chat/completions");
+
+	const out = await runBundle("SiriLLM.request.js", { surge, body: siriBody([{ type: "text", text: "Gemini 最新消息" }]), argument: argString({ Provider: "gemini", GeminiKey: "AIza-bundle", GeminiWebSearch: "1" }) });
+	const frames = parseFrames(out.response.body);
+	assert.equal(joinDeltas(frames).json.content, "Gemini 联网回答");
+	const added = frames.filter(f => f.event.endsWith("text.annotations[].added"));
+	assert.equal(added.length, 1);
+	assert.equal(added[0].data[added[0].event].annotation.url_citation.url, "https://ai.google.dev/news");
+	assert.equal(up.requests[1].url, "/v1/interactions");
+	assert.equal(up.requests[1].headers["x-goog-api-key"], "AIza-bundle");
+	assert.equal(up.requests[1].headers.authorization, undefined);
+	assert.equal(up.requests[1].body.store, false);
+	assert.deepEqual(up.requests[1].body.tools, [{ type: "google_search" }]);
+});

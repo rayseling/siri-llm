@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { DEFAULT_ACCOUNT_TEXT, IMAGE_PROVIDERS, TIMEOUT, defaultSystemPrompt, maskKey, normalizeRelayURL, parseArgument, resolveConfig, resolveImageConfig } from "../src/config.mjs";
 import { DEFAULT_COMPOSE_PROMPT } from "../src/compose.mjs";
 import { DEFAULT_VISION_PROMPT } from "../src/vision.mjs";
-import { ANTHROPIC_WEB_TOOLS, DEEPSEEK_WEB_TOOLS, RESPONSES_WEB_TOOLS, resolveProviderName } from "../src/providers.mjs";
+import { ANTHROPIC_WEB_TOOLS, DEEPSEEK_WEB_TOOLS, GEMINI_WEB_TOOLS, RESPONSES_WEB_TOOLS, isGeminiSearchModel, resolveProviderName } from "../src/providers.mjs";
 import { argString } from "./helpers.mjs";
 
 test("parseArgument：值里可以放 & = % + 这些字符，不会被截断", () => {
@@ -130,9 +130,28 @@ test("resolveConfig：WebSearch 只认 1；DeepSeek / Responses / Claude 格式�
 	for (const [provider, key] of [
 		["grok", "GrokKey"],
 		["openai", "OpenAIKey"],
-		["gemini", "GeminiKey"],
 	]) {
 		assert.equal(resolveConfig({ Provider: provider, [key]: "k", WebSearch: "1" }).serverTools, undefined, provider);
+	}
+	// 内置官方 Gemini 使用独立 GeminiWebSearch 开关：仅开 WebSearch=1 不会意外触发搜索或禁用画图
+	assert.equal(resolveConfig({ Provider: "gemini", GeminiKey: "AIza-k" }).serverTools, undefined, "Gemini 默认不联网");
+	const legacyOn = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-k", WebSearch: "1", ImageProvider: "gemini" });
+	assert.equal(legacyOn.serverTools, undefined, "WebSearch=1 不自动触发内置 Gemini 搜索");
+	assert.equal(legacyOn.image.ok, true, "WebSearch=1 不禁用内置 Gemini 画图");
+	const geminiOn = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-k", GeminiWebSearch: "1", ImageProvider: "gemini" });
+	assert.deepEqual(geminiOn.serverTools, GEMINI_WEB_TOOLS);
+	assert.equal(geminiOn.image, null, "Gemini 原生联网与画图互斥");
+	assert.equal(geminiOn.system, defaultSystemPrompt(false));
+	assert.equal(resolveImageConfig({ Provider: "gemini", GeminiKey: "AIza-k", GeminiWebSearch: "1", ImageProvider: "gemini" }).ok, true, "resolveImageConfig 不管联网");
+	assert.equal(resolveConfig({ Provider: "relay", RelayURL: "https://generativelanguage.googleapis.com/v1beta/openai", RelayModel: "gemini-3.5-flash-lite", WebSearch: "1", GeminiWebSearch: "1" }).serverTools, undefined, "中转 OpenAI 格式不自动切 Gemini 原生搜索");
+	for (const model of ["gemini-3.5-flash-lite", "models/gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-2.5-flash"]) {
+		assert.equal(isGeminiSearchModel(model), true, model);
+	}
+	for (const model of ["gemini-3-flash-preview", "gemini-3.1-pro-preview", "gemini-flash-latest", "gemini-pro-latest", "gemini-2.5-flash-preview-09-2025", "gemini-2.0-flash-exp", "gemini-nano-banana-3", "gemini-3.1-flash-image", "gemini-3.8-flash-tts", "gemma-4-31b-it"]) {
+		assert.equal(isGeminiSearchModel(model), false, model);
+		const cfg = resolveConfig({ Provider: "gemini", GeminiKey: "AIza-k", GeminiModel: model, GeminiWebSearch: "1", ImageProvider: "gemini" });
+		assert.equal(cfg.serverTools, undefined, `${model} 不启用 v1 搜索`);
+		assert.equal(cfg.image.ok, true, `${model} 不启用搜索时画图照常`);
 	}
 	// 内置 Claude 及中转 Claude/Responses 支持联网
 	const claudeOn = resolveConfig({ Provider: "claude", ClaudeKey: "k", WebSearch: "1", ...draw });
